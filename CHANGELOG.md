@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.12] - 2026-11-30
+
+- fix(plugins): harden all 12 CMS plugins, SDKs, and WordPress live CI gate to 10/10
+- chore: bundle Paymos PHP SDK v1.13.2
+- chore: rebuild canonical CMS package
+
 ## [1.12.11] - 2026-11-29
 
 - chore: bundle Paymos PHP SDK v1.13.1

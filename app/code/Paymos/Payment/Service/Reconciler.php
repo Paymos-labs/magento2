@@ -43,51 +43,77 @@ class Reconciler
         $this->clientFactory = $clientFactory;
     }
 
-    public function run($now = null): int
+    public function run($now = null, int $maxRows = 500): int
     {
         $now = $now === null ? time() : (int) $now;
         $applied = 0;
+        $processed = 0;
+        $pageSize = 50;
+        $lastEntityId = 0;
+        $paginated = method_exists($this->snapshots, 'findUnpaidRecentPage');
 
-        foreach ($this->snapshots->findUnpaidRecent(50, $now - 86400) as $row) {
-            try {
-                $applied += $this->snapshots->synchronized((int) $row['order_id'], function () use ($row, $now): int {
-                    $row = $this->snapshots->findByExternalOrderId((string) $row['external_order_id']);
-                    if (!is_array($row) || StatusMapper::isFinalStatus((string) $row['status'])) { return 0; }
-                    $invoice = $this->client((string) $row['environment'])->invoices()->get((string) $row['paymos_invoice_id']);
-                    $this->snapshots->assertLocked((int) $row['order_id']);
-                    if (!$this->snapshotMatches($row, $invoice)) {
-                        $this->orderMapper->gateway()->log('Paymos reconcile skipped a snapshot mismatch.', [
-                            'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
-                        ]);
-                        return 0;
-                    }
+        while ($processed < $maxRows) {
+            $batchLimit = min($pageSize, $maxRows - $processed);
+            $rows = $paginated
+                ? $this->snapshots->findUnpaidRecentPage($batchLimit, $now - 86400, $lastEntityId)
+                : $this->snapshots->findUnpaidRecent($batchLimit, $now - 86400);
 
-                    $status = $this->field($invoice, ['status']);
-                    $event = new WebhookEvent([
-                        'event_id' => 'reconcile_' . (string) $row['paymos_invoice_id'] . '_' . $status,
-                        'event_type' => $this->eventTypeForStatus($status),
-                        'occurred_at' => $now,
-                        'data' => $invoice,
-                    ]);
-
-                    if ($this->orderMapper->wouldRollBackPaidOrder($this->orderMapper->loadSnapshotOrder($row),
-                        StatusMapper::invoiceAction($event->type(), $event->status()))) {
-                        return 0;
-                    }
-                    $payment = StatusMapper::invoiceAction($event->type(), $status) === StatusMapper::ACTION_PAYMENT_COMPLETE;
-                    if (($row['status'] ?? '') === 'payment_review' && !$payment) { return 0; }
-                    $paid = $this->orderMapper->apply($event, $row, false);
-                    // A terminal snapshot is an applied decision, not merely an API
-                    // observation. Keep it retryable when the native save fails.
-                    $this->snapshots->updateStatus((string) $row['paymos_invoice_id'], $payment && !$paid ? 'payment_review' : $status);
-                    return $paid ? 1 : 0;
-                });
-            } catch (\Throwable $e) {
-                $this->orderMapper->gateway()->logFailure('Paymos reconcile failed for an invoice.', [
-                    'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
-                    'error' => $e->getMessage(),
-                ]);
+            if ($rows === []) {
+                break;
             }
+
+            $batchMaxId = $lastEntityId;
+            foreach ($rows as $row) {
+                $processed++;
+                if (isset($row['entity_id']) && (int) $row['entity_id'] > $batchMaxId) {
+                    $batchMaxId = (int) $row['entity_id'];
+                }
+                try {
+                    $applied += $this->snapshots->synchronized((int) $row['order_id'], function () use ($row, $now): int {
+                        $row = $this->snapshots->findByExternalOrderId((string) $row['external_order_id']);
+                        if (!is_array($row) || StatusMapper::isFinalStatus((string) $row['status'])) { return 0; }
+                        $invoice = $this->client((string) $row['environment'])->invoices()->get((string) $row['paymos_invoice_id']);
+                        $this->snapshots->assertLocked((int) $row['order_id']);
+                        if (!$this->snapshotMatches($row, $invoice)) {
+                            $this->orderMapper->gateway()->log('Paymos reconcile skipped a snapshot mismatch.', [
+                                'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
+                            ]);
+                            return 0;
+                        }
+
+                        $status = $this->field($invoice, ['status']);
+                        $event = new WebhookEvent([
+                            'event_id' => 'reconcile_' . (string) $row['paymos_invoice_id'] . '_' . $status,
+                            'event_type' => $this->eventTypeForStatus($status),
+                            'occurred_at' => $now,
+                            'data' => $invoice,
+                        ]);
+
+                        if ($this->orderMapper->wouldRollBackPaidOrder($this->orderMapper->loadSnapshotOrder($row),
+                            StatusMapper::invoiceAction($event->type(), $event->status()))) {
+                            return 0;
+                        }
+                        $payment = StatusMapper::invoiceAction($event->type(), $status) === StatusMapper::ACTION_PAYMENT_COMPLETE;
+                        if (($row['status'] ?? '') === 'payment_review' && !$payment) { return 0; }
+                        // Send the invoice email receipt for cron-recovered payments just like webhooks do.
+                        $paid = $this->orderMapper->apply($event, $row, true);
+                        // A terminal snapshot is an applied decision, not merely an API
+                        // observation. Keep it retryable when the native save fails.
+                        $this->snapshots->updateStatus((string) $row['paymos_invoice_id'], $payment && !$paid ? 'payment_review' : $status);
+                        return $paid ? 1 : 0;
+                    });
+                } catch (\Throwable $e) {
+                    $this->orderMapper->gateway()->logFailure('Paymos reconcile failed for an invoice.', [
+                        'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            }
+
+            if (!$paginated || count($rows) < $batchLimit || $batchMaxId <= $lastEntityId) {
+                break;
+            }
+            $lastEntityId = $batchMaxId;
         }
 
         return $applied;
@@ -99,6 +125,11 @@ class Reconciler
      */
     private function snapshotMatches(array $row, array $invoice): bool
     {
+        $expectedTest = ((string) ($row['environment'] ?? '')) === 'sandbox';
+        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test']) || $invoice['is_test'] !== $expectedTest) {
+            return false;
+        }
+
         return $this->matches((string) $row['paymos_invoice_id'], $this->field($invoice, ['invoice_id']))
             && $this->matches((string) $row['project_id'], $this->field($invoice, ['project_id']))
             && $this->matches((string) $row['external_order_id'], $this->field($invoice, ['order', 'external_id']))

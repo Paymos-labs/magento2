@@ -58,6 +58,12 @@ class EventStore implements CommitAwareEventStoreInterface
 
     public function remember($eventId, $ttlSeconds)
     {
+        // Clear any prior pending state on the shared singleton before attempting
+        // a new reservation so a failed/duplicate call can never affect an old row.
+        $this->pendingEventId = '';
+        $this->pendingOwnerToken = '';
+        $this->pendingTtlSeconds = 0;
+
         $eventId = (string) $eventId;
         if ($eventId === '') {
             return false;
@@ -67,8 +73,11 @@ class EventStore implements CommitAwareEventStoreInterface
         $table = $this->resource->getTableName(self::TABLE);
         $now = time();
 
-        // Prune expired reservations so a crashed callback's id can be retried.
-        $connection->delete($table, ['expires_at < ?' => $now]);
+        // Point-delete only this event's expired reservation (PK lookup, no InnoDB gap locks).
+        $connection->delete($table, [
+            'event_id = ?' => $eventId,
+            'expires_at < ?' => $now,
+        ]);
 
         $ownerToken = bin2hex(random_bytes(16));
 
@@ -76,6 +85,7 @@ class EventStore implements CommitAwareEventStoreInterface
             $connection->insert($table, [
                 'event_id' => $eventId,
                 'owner_token' => $ownerToken,
+                'is_committed' => 0,
                 'expires_at' => $now + self::RESERVATION_TTL_SECONDS,
             ]);
         } catch (AlreadyExistsException $e) {
@@ -99,11 +109,23 @@ class EventStore implements CommitAwareEventStoreInterface
     }
 
     /**
+     * Prune expired dedup rows outside the webhook hot path (called from cron)
+     * so concurrent webhooks never contend on InnoDB range-delete gap locks.
+     */
+    public function pruneExpired(?int $now = null): int
+    {
+        $connection = $this->resource->getConnection();
+        $table = $this->resource->getTableName(self::TABLE);
+
+        return (int) $connection->delete($table, ['expires_at < ?' => $now ?? time()]);
+    }
+
+    /**
      * Whether the event was processed and committed — as opposed to merely
      * locked by a delivery that has not finished (BUG-103: that one must be
      * answered non-2xx, or a retry arriving mid-processing marks it delivered).
-     * The table keeps no creation time, so a row counts as committed once it
-     * outlives any reservation remember() could have given it.
+     * Uses the explicit is_committed flag so the final 5 minutes of the dedup
+     * window (or short TTLs <= 300s) never produce false 409 retries.
      *
      * @param string $eventId
      */
@@ -116,12 +138,23 @@ class EventStore implements CommitAwareEventStoreInterface
 
         $connection = $this->resource->getConnection();
         $select = $connection->select()
-            ->from($this->resource->getTableName(self::TABLE), 'expires_at')
+            ->from($this->resource->getTableName(self::TABLE), ['is_committed', 'expires_at'])
             ->where('event_id = ?', $eventId)
             ->limit(1);
-        $expiresAt = $connection->fetchOne($select);
+        $row = $connection->fetchRow($select);
+        if (!is_array($row)) {
+            return false;
+        }
 
-        return $expiresAt !== false && (int) $expiresAt > time() + self::RESERVATION_TTL_SECONDS;
+        $now = time();
+        if (isset($row['expires_at']) && (int) $row['expires_at'] < $now) {
+            return false;
+        }
+        if (array_key_exists('is_committed', $row)) {
+            return (int) $row['is_committed'] === 1;
+        }
+
+        return (int) ($row['expires_at'] ?? 0) > $now + self::RESERVATION_TTL_SECONDS;
     }
 
     /**
@@ -141,7 +174,10 @@ class EventStore implements CommitAwareEventStoreInterface
         $table = $this->resource->getTableName(self::TABLE);
         $affected = $connection->update(
             $table,
-            ['expires_at' => time() + $this->pendingTtlSeconds],
+            [
+                'expires_at' => time() + $this->pendingTtlSeconds,
+                'is_committed' => 1,
+            ],
             [
                 'event_id = ?' => $this->pendingEventId,
                 'owner_token = ?' => $this->pendingOwnerToken,

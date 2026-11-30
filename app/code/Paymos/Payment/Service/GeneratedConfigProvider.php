@@ -28,4 +28,9 @@ class GeneratedConfigProvider
 
         return $this->cached;
     }
+
+    public function reset(): void
+    {
+        $this->cached = null;
+    }
 }

@@ -23,6 +23,7 @@ class RefundDb
     public $commits = 0;
     public $existingTables = [];
     public $engines = [];
+    public $throwOnRelease = false;
 
     public function getTransactionLevel() { return $this->level; }
     public function beginTransaction() { $this->snapshots[] = [$this->tables, $this->native]; $this->level++; }
@@ -68,7 +69,12 @@ class RefundDb
     {
         if (strpos($sql, 'GET_LOCK') !== false) { return $this->busy ? 0 : 1; }
         if (strpos($sql, 'IS_USED_LOCK') !== false) { return $this->owned ? 1 : 0; }
-        if (strpos($sql, 'RELEASE_LOCK') !== false) { return 1; }
+        if (strpos($sql, 'RELEASE_LOCK') !== false) {
+            if ($this->throwOnRelease) {
+                throw new \RuntimeException('DB connection gone during RELEASE_LOCK');
+            }
+            return 1;
+        }
         if (strpos($sql, 'SELECT ENGINE') === 0) { return $this->engines[$bind[0]] ?? 'InnoDB'; }
         if (strpos($sql, 'SELECT installation_id') === 0) { return $this->tables['paymos_refund_installation'][0]['installation_id']; }
         if (strpos($sql, 'SELECT COUNT(*)') === 0) { return count($this->fetchAll($sql, $bind)); }
@@ -104,8 +110,20 @@ class RefundDb
 class RefundResource extends \Magento\Framework\App\ResourceConnection
 {
     public $db;
-    public function __construct(RefundDb $db) { $this->db = $db; }
-    public function getConnection($resourceName = 'default') { return $this->db; }
+    public $defaultDb;
+    public $checkoutDb;
+    public function __construct(RefundDb $db, ?RefundDb $defaultDb = null, ?RefundDb $checkoutDb = null)
+    {
+        $this->db = $db;
+        $this->defaultDb = $defaultDb ?: $db;
+        $this->checkoutDb = $checkoutDb ?: $db;
+    }
+    public function getConnection($resourceName = 'default')
+    {
+        if ($resourceName === 'sales') { return $this->db; }
+        if ($resourceName === 'checkout') { return $this->checkoutDb; }
+        return $this->defaultDb;
+    }
     public function getTableName($tableName, $connectionName = 'default') { return $tableName; }
 }
 
@@ -159,12 +177,12 @@ class RefundNative extends RefundNativeGateway
         if ($this->partial || $this->db->native['refunded'] !== '0') { throw new \RuntimeException('partial native'); }
         return $this->identity($orderId);
     }
-    public function assertBoundary(bool $financial = true): string
+    public function assertBoundary(bool $financial = true, ?array $order = null): string
     {
         if (!$this->boundary) { throw new \RuntimeException('unsupported resource'); }
         return 'unit-double';
     }
-    public function draft(array $mapping, array $input, ?int $invoiceId): array
+    public function draft(array $mapping, array $input, ?int $invoiceId, ?array $lockedRestock = null): array
     {
         if (($input['partial'] ?? false) || ($invoiceId !== null && $invoiceId !== 7)) { throw new \RuntimeException('partial'); }
         return ['amount_minor' => '1000000', 'currency' => 'USD', 'order_id' => 42, 'invoice_id' => 7,
@@ -227,7 +245,8 @@ class RefundModel
     public function load($id) { return $this; }
     public function getId() { return $this->data['entity_id'] ?? null; }
     public function getAllItems() { return $this->items; }
-    public function getData($key) { return $this->data[$key] ?? '0'; }
+    public function getData($key) { return $this->data[$key] ?? null; }
+    public function isDummy($shipment = false) { return !empty($this->data['is_dummy']); }
     public function setData($key, $value) { $this->data[$key] = $value; return $this; }
     public function __call($method, $arguments)
     {

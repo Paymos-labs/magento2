@@ -8,8 +8,12 @@ use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\App\Action\HttpGetActionInterface;
 use Magento\Framework\Controller\Result\Redirect as RedirectResult;
 use Magento\Framework\Controller\ResultFactory;
+use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
+use Magento\Sales\Model\OrderFactory;
+use Magento\Sales\Model\ResourceModel\Order as OrderResource;
 use Paymos\Exception\ApiException;
+use Paymos\Payment\Model\Ui\ConfigProvider;
 use Paymos\Payment\Service\CheckoutProcessor;
 use Paymos\Payment\Service\GeneratedConfigProvider;
 use Paymos\Payment\Service\InvoiceSnapshotRepository;
@@ -60,6 +64,15 @@ class Redirect implements HttpGetActionInterface
     /** @var Logger */
     private $logger;
 
+    /** @var OrderFactory|null */
+    private $orderFactory;
+
+    /** @var OrderResource|null */
+    private $orderResource;
+
+    /** @var OrderRepositoryInterface|null */
+    private $orderRepository;
+
     public function __construct(
         ResultFactory $resultFactory,
         CheckoutSession $checkoutSession,
@@ -68,7 +81,10 @@ class Redirect implements HttpGetActionInterface
         PaymosClientFactory $clientFactory,
         Settings $settings,
         \Magento\Framework\Message\ManagerInterface $messageManager,
-        Logger $logger
+        Logger $logger,
+        ?OrderFactory $orderFactory = null,
+        ?OrderResource $orderResource = null,
+        ?OrderRepositoryInterface $orderRepository = null
     ) {
         $this->resultFactory = $resultFactory;
         $this->checkoutSession = $checkoutSession;
@@ -78,6 +94,9 @@ class Redirect implements HttpGetActionInterface
         $this->settings = $settings;
         $this->messageManager = $messageManager;
         $this->logger = $logger;
+        $this->orderFactory = $orderFactory;
+        $this->orderResource = $orderResource;
+        $this->orderRepository = $orderRepository;
     }
 
     /**
@@ -90,6 +109,11 @@ class Redirect implements HttpGetActionInterface
 
         $order = $this->checkoutSession->getLastRealOrder();
         if ($order === null || !$order->getId()) {
+            $this->messageManager->addErrorMessage((string) __('We could not find your order. Please try again.'));
+            return $redirect->setPath('checkout/cart');
+        }
+
+        if (!$this->isPaymosOrder($order)) {
             $this->messageManager->addErrorMessage((string) __('We could not find your order. Please try again.'));
             return $redirect->setPath('checkout/cart');
         }
@@ -108,7 +132,18 @@ class Redirect implements HttpGetActionInterface
     private function executeOwned(Order $order, RedirectResult $redirect)
     {
         try {
-            if ($this->reloadAndHasPayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
+            $order = $this->reloadFreshOrder($order);
+            if (!$this->isPaymosOrder($order)) {
+                $this->messageManager->addErrorMessage((string) __('We could not find your order. Please try again.'));
+                return $redirect->setPath('checkout/cart');
+            }
+            if ($this->hasNativePayment($order)) {
+                return $redirect->setPath('checkout/onepage/success');
+            }
+            if ($this->isCanceledOrder($order)) {
+                $this->messageManager->addErrorMessage((string) __('This order has been canceled. Please place a new order.'));
+                return $redirect->setPath('checkout/cart');
+            }
             $snapshot = $this->snapshots->findByOrderId((int) $order->getEntityId());
             if (is_array($snapshot) && in_array((string) $snapshot['status'], ['paid', 'paid_over', 'payment_review'], true)) {
                 $this->messageManager->addErrorMessage((string) __('The store needs to review this order before payment can continue. Please contact the store.'));
@@ -136,7 +171,14 @@ class Redirect implements HttpGetActionInterface
             $result = $processor->start($orderPayload, $environment);
 
             $this->snapshots->assertLocked((int) $order->getEntityId());
-            if ($this->reloadAndHasPayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
+            $order = $this->reloadFreshOrder($order);
+            if ($this->hasNativePayment($order)) {
+                return $redirect->setPath('checkout/onepage/success');
+            }
+            if ($this->isCanceledOrder($order)) {
+                $this->messageManager->addErrorMessage((string) __('This order has been canceled. Please place a new order.'));
+                return $redirect->setPath('checkout/cart');
+            }
 
             // Apply the configured "while awaiting payment" status so the merchant
             // sees the order in their chosen pre-payment status during the redirect.
@@ -146,12 +188,13 @@ class Redirect implements HttpGetActionInterface
             try {
                 $newStatus = $this->settings->newOrderStatus($order->getStoreId());
                 if ($newStatus !== '' && $newStatus !== (string) $order->getStatus()) {
+                    $this->alignPrePaymentState($order, $newStatus);
                     $order->setStatus($newStatus);
                     $order->addCommentToStatusHistory(
                         (string) __('Customer is paying via Paymos. Invoice: %1', $result['invoice_id']),
                         $newStatus
                     );
-                    $order->save();
+                    $this->saveOrder($order);
                 }
             } catch (\Throwable $e) {
                 $this->logger->warning('Paymos could not apply the awaiting-payment order status.', [
@@ -162,7 +205,8 @@ class Redirect implements HttpGetActionInterface
 
             return $redirect->setUrl($result['payment_url']);
         } catch (\Paymos\Plugin\InvoiceReplacementBlockedException $e) {
-            if ($this->reloadAndHasPayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
+            $order = $this->reloadFreshOrder($order);
+            if ($this->hasNativePayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
             // The order's previous Paymos invoice may still be paid (BUG-166): no
             // second invoice was cut, and cancelling the order here would hide a
             // payment that can still arrive on the old one. Leave the order as it
@@ -173,11 +217,18 @@ class Redirect implements HttpGetActionInterface
             $this->noteForManualReview($order, $e->result()->summary());
             $this->messageManager->addErrorMessage((string) __('The store needs to review this order before payment can continue. Please contact the store.'));
         } catch (ApiException $e) {
-            if ($this->reloadAndHasPayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
+            $order = $this->reloadFreshOrder($order);
+            if ($this->hasNativePayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
+            $this->logger->warning('Paymos invoice creation API call failed.', [
+                'order_id' => (int) $order->getEntityId(),
+                'status' => $e->statusCode(),
+                'error' => $e->detail(),
+            ]);
             $this->failOrder($order, 'Paymos invoice creation failed: ' . $e->detail());
-            $this->messageManager->addErrorMessage((string) __('We could not start the crypto payment: %1', $e->detail()));
+            $this->messageManager->addErrorMessage((string) __('We could not start the crypto payment. Please choose another method.'));
         } catch (\Throwable $e) {
-            if ($this->reloadAndHasPayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
+            $order = $this->reloadFreshOrder($order);
+            if ($this->hasNativePayment($order)) { return $redirect->setPath('checkout/onepage/success'); }
             $this->failOrder($order, 'Paymos invoice creation failed: ' . $e->getMessage());
             $this->messageManager->addErrorMessage((string) __('We could not start the crypto payment. Please choose another method.'));
         }
@@ -191,15 +242,69 @@ class Redirect implements HttpGetActionInterface
         return $redirect->setPath('checkout/cart');
     }
 
-    private function reloadAndHasPayment(Order $order): bool
+    private function reloadFreshOrder(Order $order): Order
     {
         $orderId = (int) $order->getEntityId();
         $this->snapshots->assertLocked($orderId);
+        if ($this->orderFactory !== null && $this->orderResource !== null) {
+            $fresh = $this->orderFactory->create();
+            $this->orderResource->load($fresh, $orderId);
+            if (!$fresh->getEntityId()) {
+                throw new \RuntimeException('Magento order no longer exists.');
+            }
+            return $fresh;
+        }
         $order->reset();
         $order->getResource()->load($order, $orderId);
-        if (!$order->getEntityId()) { throw new \RuntimeException('Magento order no longer exists.'); }
+        if (!$order->getEntityId()) {
+            throw new \RuntimeException('Magento order no longer exists.');
+        }
+        return $order;
+    }
+
+    private function isPaymosOrder(Order $order): bool
+    {
+        $payment = method_exists($order, 'getPayment') ? $order->getPayment() : null;
+        return is_object($payment)
+            && method_exists($payment, 'getMethod')
+            && (string) $payment->getMethod() === ConfigProvider::CODE;
+    }
+
+    private function hasNativePayment(Order $order): bool
+    {
         return (float) $order->getTotalPaid() > 0 || (float) $order->getTotalRefunded() > 0
             || in_array((string) $order->getState(), [Order::STATE_PROCESSING, Order::STATE_COMPLETE, Order::STATE_CLOSED], true);
+    }
+
+    private function isCanceledOrder(Order $order): bool
+    {
+        return (method_exists($order, 'isCanceled') && $order->isCanceled())
+            || (string) $order->getState() === Order::STATE_CANCELED;
+    }
+
+    private function alignPrePaymentState(Order $order, string $newStatus): void
+    {
+        if (!method_exists($order, 'setState')) {
+            return;
+        }
+        if ($newStatus === Order::STATE_PENDING_PAYMENT) {
+            $order->setState(Order::STATE_PENDING_PAYMENT);
+        } elseif ($newStatus === 'pending' && (string) $order->getState() === Order::STATE_PAYMENT_REVIEW) {
+            $order->setState(Order::STATE_NEW);
+        }
+    }
+
+    private function saveOrder(Order $order): void
+    {
+        if ($this->orderRepository !== null) {
+            $this->orderRepository->save($order);
+            return;
+        }
+        if ($this->orderResource !== null) {
+            $this->orderResource->save($order);
+            return;
+        }
+        $order->save();
     }
 
     private function noteForManualReview(Order $order, string $summary): void
@@ -210,7 +315,7 @@ class Redirect implements HttpGetActionInterface
         ]);
         try {
             $order->addCommentToStatusHistory('Paymos payment needs manual review. ' . $summary);
-            $order->save();
+            $this->saveOrder($order);
         } catch (\Throwable $e) {
             $this->logger->warning('Paymos could not note the order for manual review.', [
                 'order_id' => (int) $order->getEntityId(),
@@ -222,11 +327,30 @@ class Redirect implements HttpGetActionInterface
     private function failOrder(Order $order, string $comment): void
     {
         try {
-            $this->checkoutSession->restoreQuote();
-            if ($order->canCancel()) {
-                $order->registerCancellation($comment);
-                $order->save();
+            if (!$this->isPaymosOrder($order) || $this->hasNativePayment($order)) {
+                return;
             }
+            if (!$this->isCanceledOrder($order)) {
+                // Lift STATE_PAYMENT_REVIEW (set by AuthorizeCommand's pending flag)
+                // before checking canCancel(), and call cancel() so order_cancel_after
+                // fires and releases MSI/legacy stock reservations BEFORE restoring the quote.
+                if ((method_exists($order, 'isPaymentReview') && $order->isPaymentReview())
+                    || (string) $order->getState() === Order::STATE_PAYMENT_REVIEW) {
+                    $payment = method_exists($order, 'getPayment') ? $order->getPayment() : null;
+                    if (is_object($payment) && method_exists($payment, 'setIsTransactionPending')) {
+                        $payment->setIsTransactionPending(false);
+                    }
+                    if (method_exists($order, 'setState')) {
+                        $order->setState(Order::STATE_PENDING_PAYMENT);
+                    }
+                }
+                if ($order->canCancel()) {
+                    $order->cancel();
+                    $order->addCommentToStatusHistory($comment, $order->getStatus());
+                    $this->saveOrder($order);
+                }
+            }
+            $this->checkoutSession->restoreQuote();
         } catch (\Throwable $e) {
             // Best-effort cleanup; the customer already sees an error message.
             $this->logger->warning('Paymos could not roll back the order after a failed invoice create.', [

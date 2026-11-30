@@ -21,13 +21,25 @@ function paymos_m2_late_processor(array $opts = array())
     });
     $gateway = isset($opts['gateway']) ? $opts['gateway'] : new FakeOrderGateway();
 
+    $defaultLateInvoice = array(
+        'invoice_id' => 'inv_123',
+        'project_id' => 'prj_123',
+        'status' => 'expired',
+        'is_test' => true,
+        'order' => array(
+            'external_id' => '100000042-0',
+            'amount' => '100',
+            'currency' => 'USD',
+        ),
+    );
+
     $processor = new WebhookProcessor(
         $config,
         $snapshots,
         $eventStore,
         new OrderMapper($gateway, paymos_m2_settings(array('payment/paymos/paid_order_status' => 'processing'))),
-        static function () use ($opts) {
-            return paymos_m2_reverse_client(isset($opts['invoice']) ? $opts['invoice'] : array());
+        static function () use ($opts, $defaultLateInvoice) {
+            return paymos_m2_reverse_client(isset($opts['invoice']) ? $opts['invoice'] : $defaultLateInvoice);
         }
     );
 

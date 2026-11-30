@@ -23,6 +23,11 @@ final class FakeDbConnection
     /** @var array<string, array<string, mixed>> */
     public $rows = array();
     public $locks = array();
+    public $databaseName = 'magento_test';
+    public $lastLockName = '';
+    public $lastLockTimeout = null;
+    public $throwOnRelease = false;
+    public $deleteWheres = array();
 
     /**
      * @param array<string, mixed> $bind
@@ -58,6 +63,7 @@ final class FakeDbConnection
      */
     public function delete($table, $where = '')
     {
+        $this->deleteWheres[] = $where;
         $affected = 0;
         foreach ($this->matchingIds($where) as $id) {
             unset($this->rows[$id]);
@@ -72,11 +78,41 @@ final class FakeDbConnection
         return new FakeDbSelect($this);
     }
 
+    public function quoteInto($text, $value)
+    {
+        return str_replace('?', "'" . addslashes((string) $value) . "'", (string) $text);
+    }
+
+    public function fetchRow($select, array $bind = array())
+    {
+        if ($select instanceof FakeDbSelect) {
+            $id = $select->whereValue();
+            if (!isset($this->rows[$id])) {
+                return false;
+            }
+            return $this->rows[$id];
+        }
+
+        return false;
+    }
+
     public function fetchOne($select, array $bind = array())
     {
         if (is_string($select)) {
-            if (strpos($select, 'GET_LOCK') !== false) { $this->locks[$bind[0]] = true; return 1; }
-            if (strpos($select, 'RELEASE_LOCK') !== false) { unset($this->locks[$bind[0]]); return 1; }
+            if (strpos($select, 'SELECT DATABASE()') !== false) { return $this->databaseName; }
+            if (strpos($select, 'GET_LOCK') !== false) {
+                $this->lastLockName = (string) $bind[0];
+                $this->lastLockTimeout = isset($bind[1]) ? (int) $bind[1] : null;
+                $this->locks[$bind[0]] = true;
+                return 1;
+            }
+            if (strpos($select, 'RELEASE_LOCK') !== false) {
+                if ($this->throwOnRelease) {
+                    throw new \RuntimeException('Connection gone during RELEASE_LOCK');
+                }
+                unset($this->locks[$bind[0]]);
+                return 1;
+            }
             if (strpos($select, 'IS_USED_LOCK') !== false) { return empty($this->locks[$bind[0]]) ? 0 : 1; }
         }
         if ($select instanceof FakeDbSelect) {
@@ -197,6 +233,11 @@ final class FakeDbSelect
     }
 
     public function limit($count = null, $offset = null)
+    {
+        return $this;
+    }
+
+    public function order($spec)
     {
         return $this;
     }
@@ -629,6 +670,10 @@ final class FakeScopeConfig implements \Magento\Framework\App\Config\ScopeConfig
 
     public function getValue($path, $scope = null, $scopeId = null)
     {
+        if ($scope === \Magento\Store\Model\ScopeInterface::SCOPE_WEBSITES && $scopeId !== null
+            && array_key_exists($path . '|website:' . $scopeId, $this->values)) {
+            return $this->values[$path . '|website:' . $scopeId];
+        }
         if ($scopeId !== null && array_key_exists($path . '|' . $scopeId, $this->values)) {
             return $this->values[$path . '|' . $scopeId];
         }

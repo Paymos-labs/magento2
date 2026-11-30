@@ -21,7 +21,9 @@ class RefundGuard
 
     public function aroundSave($subject, callable $proceed, $creditmemo)
     {
-        $this->assertAllowed($creditmemo, true);
+        if (!$this->native->permitsPersistedUpdate($creditmemo)) {
+            $this->assertAllowed($creditmemo, true);
+        }
         return $proceed($creditmemo);
     }
 

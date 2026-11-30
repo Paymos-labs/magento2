@@ -69,16 +69,24 @@ function test_magento_event_store_prunes_expired_reservation_before_insert()
     $connection = new FakeDbConnection();
     $store = new EventStore(new ResourceConnection($connection));
 
-    // A stale reservation from a crashed callback (already past its expiry).
-    $connection->rows['evt_stale'] = ['event_id' => 'evt_stale', 'expires_at' => 1];
+    // A stale reservation from a crashed callback (already past its expiry) +
+    // another unrelated expired row.
+    $connection->rows['evt_stale'] = ['event_id' => 'evt_stale', 'expires_at' => 1, 'is_committed' => 0];
+    $connection->rows['evt_other_stale'] = ['event_id' => 'evt_other_stale', 'expires_at' => 1, 'is_committed' => 0];
 
+    // Re-delivering evt_stale point-deletes ONLY evt_stale (PK lookup, no gap-lock range DELETE).
     assertTrueValue(
-        $store->remember('evt_fresh', 604800),
-        'A fresh event must be remembered after pruning expired rows.'
+        $store->remember('evt_stale', 604800),
+        'An expired reservation for the same event id must be pruned and re-acquired.'
     );
+    assertTrueValue(
+        isset($connection->rows['evt_other_stale']),
+        'remember() must NOT issue an unconditional global range DELETE across unrelated rows.'
+    );
+    assertSameValue(1, $store->pruneExpired(), 'Cron pruneExpired() removes expired rows outside webhook hot path.');
     assertFalseValue(
-        isset($connection->rows['evt_stale']),
-        'remember() must prune reservations whose expiry has passed.'
+        isset($connection->rows['evt_other_stale']),
+        'pruneExpired() must delete unrelated expired reservations.'
     );
 }
 

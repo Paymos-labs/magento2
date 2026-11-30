@@ -409,7 +409,8 @@ function test_magento_refund_native_entry_checks_acl_form_key_and_intercepts_sav
         $target = $field === 'post' ? $request : ($field === 'allowed' ? $auth : $form);
         $target->$field = false;
         $response = $entry->aroundExecute(null, $proceed);
-        assertSameValue('adminhtml/system_config/edit', $response['path'], 'Access refusal returns to panel');
+        $expectedPath = $field === 'allowed' ? 'sales/order/view' : 'adminhtml/system_config/edit';
+        assertSameValue($expectedPath, $response['path'], 'Access refusal returns to permitted destination');
         assertSameValue('refund_access_denied', end($logger->warnings)['reason'], 'Access code stays in log');
         assertContainsValue('Magento did not save this credit memo.', end($messages->notices), 'Access refusal uses existing readable text');
         $target->$field = true;
@@ -802,19 +803,44 @@ function test_magento_refund_msi_blocks_full_even_when_reservations_are_empty()
 {
     list($db, $store, $http, $unused, $credentials) = magento_refund_fixture();
     magento_refund_native_rows($db);
+    $order = new \Paymos\Payment\Tests\RefundModel($db->tables['sales_order'][0] + ['status' => 'processing'], $db);
+    $invoice = new \Paymos\Payment\Tests\RefundModel($db->tables['sales_invoice'][0]);
     $native = magento_refund_inject(RefundNativeGateway::class, ['resource' => new RefundResource($db), 'store' => $store,
-        'metadata' => new class { public function getVersion() { return '2.4.7-p3'; } }]);
+        'metadata' => new class { public function getVersion() { return '2.4.9'; } },
+        'scopeConfig' => new \Paymos\Payment\Tests\FakeScopeConfig(),
+        'orders' => new \Paymos\Payment\Tests\RefundModelFactory($order),
+        'invoices' => new \Paymos\Payment\Tests\RefundModelFactory($invoice),
+        'creditmemos' => new \Paymos\Payment\Tests\RefundMemoFactory()]);
     $adapter = new RefundAdapter($store, $native, $credentials,
         new RefundClients(new \Paymos\Client(new \Paymos\ClientConfig('pk_test_key', 'sk_test_key'), $http)));
-    assertSameValue('2.4.7-p3', $native->assertBoundary(true), 'Supported non-MSI boundary passes');
-    $db->existingTables = ['inventory_reservation'];
+
+    // Standard Magento 2.4.7-2.4.9 installs ship with MSI (inventory_reservation) and
+    // Adobe Commerce ships with magento_customerbalance / magento_giftcardaccount tables.
+    // On the shared default/sales InnoDB connection with 0 balance/giftcard on the order,
+    // full refunds MUST succeed!
+    $db->existingTables = ['inventory_reservation', 'magento_customerbalance', 'magento_giftcardaccount'];
     $db->tables['inventory_reservation'] = [];
-    magento_refund_throws(static function () use ($native) { $native->assertBoundary(true); }, 'resource_requires_verification');
-    magento_refund_throws(static function () use ($adapter) { $adapter->submit(42, 'full', 'request-msi-0001', []); }, 'resource_requires_verification');
-    assertSameValue([], $http->requests, 'Unsupported full MSI refund stops before HTTP');
-    assertSameValue('2.4.7-p3', $native->assertBoundary(false), 'Cash-only boundary does not reject MSI');
-    $over = $adapter->submit(42, 'overpayment', 'request-msi-over-01');
-    assertSameValue('created', $over->cashState(), 'MSI still permits overpayment request');
+    assertSameValue('2.4.9', $native->assertBoundary(true, $db->tables['sales_order'][0]), 'Standard MSI on shared InnoDB connection passes');
+    $full = $adapter->submit(42, 'full', 'request-msi-0001', []);
+    assertSameValue('created', $full->cashState(), 'Full refund succeeds on default Magento 2.4.9 MSI install');
+
+    // Non-InnoDB inventory_reservation MUST still be rejected.
+    $db->engines['inventory_reservation'] = 'MyISAM';
+    magento_refund_throws(static function () use ($native, $db) { $native->assertBoundary(true, $db->tables['sales_order'][0]); }, 'requires_innodb');
+    $db->engines['inventory_reservation'] = 'InnoDB';
+
+    // Order with Store Credit or Gift Card applied MUST be rejected for full refunds,
+    // while overpayment (cash-only) remains allowed.
+    $withStoreCredit = $db->tables['sales_order'][0] + ['customer_balance_amount' => '15.0000'];
+    magento_refund_throws(static function () use ($native, $withStoreCredit) { $native->assertBoundary(true, $withStoreCredit); }, 'resource_requires_verification');
+    $withGiftCard = $db->tables['sales_order'][0] + ['gift_cards_amount' => '10.0000'];
+    magento_refund_throws(static function () use ($native, $withGiftCard) { $native->assertBoundary(true, $withGiftCard); }, 'resource_requires_verification');
+    assertSameValue('2.4.9', $native->assertBoundary(false, $withStoreCredit), 'Cash-only overpayment allows store credit orders');
+
+    // Split-DB (sales != default) MUST be rejected.
+    $splitNative = magento_refund_inject(RefundNativeGateway::class, ['resource' => new RefundResource($db, new RefundDb()), 'store' => $store,
+        'metadata' => new class { public function getVersion() { return '2.4.9'; } }]);
+    magento_refund_throws(static function () use ($splitNative) { $splitNative->assertBoundary(true); }, 'connection_unsupported');
 }
 
 function test_magento_refund_panel_returns_loaded_order_number_and_money()

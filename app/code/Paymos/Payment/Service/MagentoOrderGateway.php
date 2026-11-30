@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Paymos\Payment\Service;
 
-use Magento\Framework\DB\Transaction;
+use Magento\Framework\DB\TransactionFactory;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
 use Magento\Sales\Model\Order\Email\Sender\InvoiceSender;
+use Magento\Sales\Model\Order\Payment\Transaction as PaymentTransaction;
+use Magento\Sales\Model\OrderFactory;
+use Magento\Sales\Model\ResourceModel\Order as OrderResource;
 use Magento\Sales\Model\Service\InvoiceService;
 use Paymos\Plugin\AmountGuard;
 
@@ -32,8 +35,8 @@ class MagentoOrderGateway implements MagentoOrderGatewayInterface
     /** @var InvoiceService */
     private $invoiceService;
 
-    /** @var Transaction */
-    private $transaction;
+    /** @var TransactionFactory */
+    private $transactionFactory;
 
     /** @var InvoiceSender */
     private $invoiceSender;
@@ -44,20 +47,30 @@ class MagentoOrderGateway implements MagentoOrderGatewayInterface
     /** @var Settings */
     private $settings;
 
+    /** @var OrderFactory|null */
+    private $orderFactory;
+
+    /** @var OrderResource|null */
+    private $orderResource;
+
     public function __construct(
         OrderRepositoryInterface $orderRepository,
         InvoiceService $invoiceService,
-        Transaction $transaction,
+        TransactionFactory $transactionFactory,
         InvoiceSender $invoiceSender,
         Logger $logger,
-        Settings $settings
+        Settings $settings,
+        ?OrderFactory $orderFactory = null,
+        ?OrderResource $orderResource = null
     ) {
         $this->orderRepository = $orderRepository;
         $this->invoiceService = $invoiceService;
-        $this->transaction = $transaction;
+        $this->transactionFactory = $transactionFactory;
         $this->invoiceSender = $invoiceSender;
         $this->logger = $logger;
         $this->settings = $settings;
+        $this->orderFactory = $orderFactory;
+        $this->orderResource = $orderResource;
     }
 
     /**
@@ -144,8 +157,20 @@ class MagentoOrderGateway implements MagentoOrderGatewayInterface
             if ((int) $invoice->getState() !== \Magento\Sales\Model\Order\Invoice::STATE_PAID) {
                 throw new \RuntimeException('Magento did not register the Paymos invoice as paid.');
             }
+            if (method_exists($payment, 'addTransaction')) {
+                $paymentTransaction = $payment->addTransaction(
+                    PaymentTransaction::TYPE_CAPTURE,
+                    $invoice,
+                    false
+                );
+                if (is_object($paymentTransaction) && method_exists($paymentTransaction, 'setIsClosed')) {
+                    $paymentTransaction->setIsClosed(true);
+                }
+            }
 
-            $transactionSave = $this->transaction->addObject($invoice)->addObject($invoice->getOrder());
+            $transactionSave = $this->transactionFactory->create()
+                ->addObject($invoice)
+                ->addObject($invoice->getOrder());
             $transactionSave->save();
 
             if ($notifyCustomer) {
@@ -157,14 +182,20 @@ class MagentoOrderGateway implements MagentoOrderGatewayInterface
             }
         }
 
-        // A delayed snapshot retry must not undo fulfilment or a later refund.
-        if ($alreadyInvoiced && in_array($order->getState(), [Order::STATE_COMPLETE, Order::STATE_CLOSED], true)) {
+        // Virtual/downloadable orders transition straight to COMPLETE during
+        // invoice save, and a delayed snapshot retry must not undo fulfilment or
+        // a later refund. Preserve COMPLETE/CLOSED instead of overwriting to PROCESSING.
+        if (in_array((string) $order->getState(), [Order::STATE_COMPLETE, Order::STATE_CLOSED], true)) {
+            if (!$alreadyInvoiced) {
+                $order->addCommentToStatusHistory($comment, $order->getStatus())->setIsCustomerNotified(false);
+                $this->orderRepository->save($order);
+            }
             return;
         }
 
         $order->setState(Order::STATE_PROCESSING);
         $order->setStatus($paidStatus !== '' ? $paidStatus : Order::STATE_PROCESSING);
-        $order->addCommentToStatusHistory($comment, $order->getStatus())->setIsCustomerNotified($notifyCustomer);
+        $order->addCommentToStatusHistory($comment, $order->getStatus())->setIsCustomerNotified(false);
         $this->orderRepository->save($order);
     }
 
@@ -175,11 +206,41 @@ class MagentoOrderGateway implements MagentoOrderGatewayInterface
             return;
         }
 
-        if ($order->canCancel()) {
-            $order->cancel();
+        if ((method_exists($order, 'isCanceled') && $order->isCanceled())
+            || (string) $order->getState() === Order::STATE_CANCELED) {
+            return;
         }
 
-        $order->addCommentToStatusHistory($comment, $order->getStatus());
+        // Never cancel an order that already received payment or reached a paid state.
+        if ((float) $order->getTotalPaid() > 0.0
+            || in_array((string) $order->getState(), [Order::STATE_PROCESSING, Order::STATE_COMPLETE, Order::STATE_CLOSED], true)) {
+            return;
+        }
+
+        // AuthorizeCommand marks redirect orders pending, placing them in
+        // STATE_PAYMENT_REVIEW where Magento's Order::canCancel() always returns
+        // false. Lift payment_review before cancelling so Order::cancel() runs
+        // and fires order_cancel_after to release MSI/legacy stock reservations.
+        if ((method_exists($order, 'isPaymentReview') && $order->isPaymentReview())
+            || (string) $order->getState() === Order::STATE_PAYMENT_REVIEW) {
+            $payment = $order->getPayment();
+            if ($payment !== null && method_exists($payment, 'setIsTransactionPending')) {
+                $payment->setIsTransactionPending(false);
+            }
+            $order->setState(Order::STATE_PENDING_PAYMENT);
+        }
+
+        if (!$order->canCancel()) {
+            throw new \RuntimeException('Magento order cannot be canceled.');
+        }
+
+        $order->cancel();
+        if (!((method_exists($order, 'isCanceled') && $order->isCanceled())
+            || (string) $order->getState() === Order::STATE_CANCELED)) {
+            throw new \RuntimeException('Magento order did not transition to canceled.');
+        }
+
+        $order->addCommentToStatusHistory($comment, $order->getStatus())->setIsCustomerNotified(false);
         $this->orderRepository->save($order);
     }
 
@@ -253,6 +314,15 @@ class MagentoOrderGateway implements MagentoOrderGatewayInterface
 
     private function getOrder(int $orderId): ?Order
     {
+        // Load a fresh isolated Order instance instead of resetting OrderRepository's
+        // cached singleton in place (which strips extension_attributes like
+        // shipping_assignments on the shared registry instance).
+        if ($this->orderFactory !== null && $this->orderResource !== null) {
+            $order = $this->orderFactory->create();
+            $this->orderResource->load($order, $orderId);
+            return ($order instanceof Order && $order->getEntityId()) ? $order : null;
+        }
+
         try {
             $order = $this->orderRepository->get($orderId);
         } catch (NoSuchEntityException $e) {
@@ -262,11 +332,7 @@ class MagentoOrderGateway implements MagentoOrderGatewayInterface
         if (!$order instanceof Order) {
             return null;
         }
-        // OrderRepository caches models. register() mutates payment/items before
-        // transaction save, so a failed save must not become the next attempt's
-        // evidence. Reset child collections as well as scalar totals and reload.
-        $order->reset();
-        $order->getResource()->load($order, $orderId);
+
         return $order->getEntityId() ? $order : null;
     }
 }

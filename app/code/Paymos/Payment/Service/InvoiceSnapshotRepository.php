@@ -14,6 +14,7 @@ use Magento\Framework\App\ResourceConnection;
 class InvoiceSnapshotRepository implements SnapshotRepositoryInterface
 {
     private const TABLE = 'paymos_payment_invoice';
+    private const LOCK_WAIT_SECONDS = 5;
 
     /** @var ResourceConnection */
     private $resource;
@@ -32,8 +33,9 @@ class InvoiceSnapshotRepository implements SnapshotRepositoryInterface
             return $action();
         }
         $connection = $this->resource->getConnection();
-        $name = 'paymos_order_' . sha1($this->resource->getTableName(self::TABLE) . ':' . $orderId);
-        if ((int) $connection->fetchOne('SELECT GET_LOCK(?, 0)', [$name]) !== 1) {
+        $schema = (string) ($connection->fetchOne('SELECT DATABASE()') ?: '');
+        $name = 'paymos_order_' . sha1($schema . ':' . $this->resource->getTableName(self::TABLE) . ':' . $orderId);
+        if ((int) $connection->fetchOne('SELECT GET_LOCK(?, ?)', [$name, self::LOCK_WAIT_SECONDS]) !== 1) {
             throw new \RuntimeException('Paymos order is being updated. Please retry.');
         }
         $this->locks[$orderId] = $name;
@@ -42,7 +44,11 @@ class InvoiceSnapshotRepository implements SnapshotRepositoryInterface
             return $action();
         } finally {
             unset($this->locks[$orderId]);
-            $connection->fetchOne('SELECT RELEASE_LOCK(?)', [$name]);
+            try {
+                $connection->fetchOne('SELECT RELEASE_LOCK(?)', [$name]);
+            } catch (\Throwable $e) {
+                // Never mask an original exception when the DB connection has dropped.
+            }
         }
     }
 
@@ -133,14 +139,40 @@ class InvoiceSnapshotRepository implements SnapshotRepositoryInterface
      */
     public function findUnpaidRecent(int $limit, int $createdAfterUnix): array
     {
+        return $this->findUnpaidRecentPage($limit, $createdAfterUnix, 0);
+    }
+
+    /**
+     * Keyset-paginated lookup of non-terminal snapshots created within the
+     * lookback window (plus bounded 7-day payment_review items so old review
+     * rows cannot starve fresh orders). Timestamps are UTC (gmdate).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function findUnpaidRecentPage(int $limit, int $createdAfterUnix, int $lastEntityId = 0): array
+    {
         $connection = $this->resource->getConnection();
         $table = $this->resource->getTableName(self::TABLE);
+        $recentCutoff = gmdate('Y-m-d H:i:s', $createdAfterUnix);
+        $reviewCutoff = gmdate('Y-m-d H:i:s', $createdAfterUnix - (6 * 86400));
+
         $select = $connection->select()
             ->from($table)
-            ->where('status NOT IN (?)', ['paid', 'paid_over', 'underpaid', 'expired', 'cancelled'])
-            ->where("(status = 'payment_review' OR created_at >= ?)", date('Y-m-d H:i:s', $createdAfterUnix))
-            ->order('entity_id DESC')
-            ->limit($limit);
+            ->where('status NOT IN (?)', ['paid', 'paid_over', 'underpaid', 'expired', 'cancelled']);
+
+        if (method_exists($connection, 'quoteInto')) {
+            $recentCond = $connection->quoteInto('created_at >= ?', $recentCutoff);
+            $reviewCond = $connection->quoteInto("(status = 'payment_review' AND created_at >= ?)", $reviewCutoff);
+            $select->where('(' . $recentCond . ' OR ' . $reviewCond . ')');
+        } else {
+            $select->where("(status = 'payment_review' OR created_at >= ?)", $recentCutoff);
+        }
+
+        if ($lastEntityId > 0) {
+            $select->where('entity_id > ?', $lastEntityId);
+        }
+
+        $select->order('entity_id ASC')->limit($limit);
 
         $rows = $connection->fetchAll($select);
 

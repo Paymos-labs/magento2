@@ -84,3 +84,5 @@ jobs:
       - name: Checkout the Paymos PHP SDK mirror
         run: git clone --branch v1.12.0 --depth=1 https://github.com/paymos-labs/php-sdk "$RUNNER_TEMP/php-sdk"
       - run: PAYMOS_SDK_SRC="$RUNNER_TEMP/php-sdk/src" PAYMOS_CONFORMANCE_CONTRACT="$RUNNER_TEMP/php-sdk/conformance/contract.json" php tests/run.php
+      - name: Refund panel JS tests
+        run: PAYMOS_SDK_SRC="$RUNNER_TEMP/php-sdk/src" node --test tests/refund-panel.test.js

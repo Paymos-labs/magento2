@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Paymos\Payment\Cron;
 
+use Paymos\Payment\Service\EventStore;
 use Paymos\Payment\Service\GeneratedConfigProvider;
 use Paymos\Payment\Service\InvoiceSnapshotRepository;
 use Paymos\Payment\Service\MagentoOrderGateway;
@@ -34,22 +35,37 @@ class ReconcileInvoices
     /** @var Settings */
     private $settings;
 
+    /** @var EventStore|null */
+    private $eventStore;
+
     public function __construct(
         GeneratedConfigProvider $configProvider,
         InvoiceSnapshotRepository $snapshots,
         MagentoOrderGateway $orderGateway,
         PaymosClientFactory $clientFactory,
-        Settings $settings
+        Settings $settings,
+        ?EventStore $eventStore = null
     ) {
         $this->configProvider = $configProvider;
         $this->snapshots = $snapshots;
         $this->orderGateway = $orderGateway;
         $this->clientFactory = $clientFactory;
         $this->settings = $settings;
+        $this->eventStore = $eventStore;
     }
 
     public function execute(): void
     {
+        if ($this->eventStore !== null) {
+            try {
+                $this->eventStore->pruneExpired();
+            } catch (\Throwable $e) {
+                $this->orderGateway->logFailure('Paymos could not prune expired webhook dedup rows.', [
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
         $config = $this->configProvider->get();
         if ($config->webhookSecrets() === []) {
             return;

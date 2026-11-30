@@ -48,10 +48,12 @@
         </arguments>
     </virtualType>
 
-    <!-- Validators: default pool (country/availability handled by the adapter) -->
+    <!-- Validators: availability requires configured credentials for the active mode -->
     <virtualType name="PaymosValidatorPool" type="Magento\Payment\Gateway\Validator\ValidatorPool">
         <arguments>
-            <argument name="validators" xsi:type="array"/>
+            <argument name="validators" xsi:type="array">
+                <item name="availability" xsi:type="string">Paymos\Payment\Gateway\Validator\AvailabilityValidator</item>
+            </argument>
         </arguments>
     </virtualType>
 
@@ -82,7 +84,7 @@
         </arguments>
     </type>
     <type name="Paymos\Payment\Controller\Payment\Callback">
-        <arguments><argument name="refunds" xsi:type="object">Paymos\Payment\Service\RefundAdapter</argument></arguments>
+        <arguments><argument name="refunds" xsi:type="object">Paymos\Payment\Service\RefundAdapter\Proxy</argument></arguments>
     </type>
     <type name="Magento\Sales\Controller\Adminhtml\Order\Creditmemo\Save">
         <plugin name="paymos_refund_preflight" type="Paymos\Payment\Plugin\RefundEntry" sortOrder="1"/>

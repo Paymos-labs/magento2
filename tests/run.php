@@ -37,6 +37,7 @@ $testFiles = array(
     __DIR__ . '/InvoiceGatewayTest.php',
     __DIR__ . '/ConnectionStatusTest.php',
     __DIR__ . '/RefundAdapterTest.php',
+    __DIR__ . '/AuditRegressionTest.php',
 );
 
 foreach ($testFiles as $file) {

@@ -63,7 +63,7 @@ class RefundAdapter implements NativeRefundProjectorInterface
                 'invoice_id' => $mapping['snapshot']['paymos_invoice_id'], 'project_id' => $mapping['snapshot']['project_id'],
                 'environment' => $mapping['snapshot']['environment'], 'mode' => $mode, 'full_draft' => $draft]);
             // Native guards run before the intent; server guards run from the committed intent.
-            $this->native->assertBoundary($mode === RefundStates::FULL);
+            $this->native->assertBoundary($mode === RefundStates::FULL, $mapping['order']);
             $this->capability($intent);
             $intent = $this->store->createIntent($intent);
             return $this->submitExisting($intent);
@@ -96,12 +96,10 @@ class RefundAdapter implements NativeRefundProjectorInterface
             $this->capability($intent);
             $this->assertIdentity($intent);
             $mapping = $this->native->mapping($this->orderId($intent));
-            $this->native->assertBoundary($intent->mode() === RefundStates::FULL);
+            $this->native->assertBoundary($intent->mode() === RefundStates::FULL, $mapping['order']);
             if ($intent->mode() === RefundStates::FULL) {
                 $saved = $intent->fullDraft();
-                $draft = $this->native->draft($mapping, $saved['request_input'], $saved['entry_invoice_id']);
-                unset($saved['request_input'], $saved['entry_invoice_id']);
-                if ($draft !== $saved) {
+                if (!$this->native->draftMatchesLocked($mapping, $saved)) {
                     return 'refund_native_draft_changed';
                 }
             }
@@ -218,18 +216,37 @@ class RefundAdapter implements NativeRefundProjectorInterface
         $this->reconcile($intent->operationId());
     }
 
-    public function run(): int
+    public function run(int $budget = 500): int
     {
         $count = 0;
-        $page = $this->store->listDue(new \DateTimeImmutable('now'), 100, null);
-        foreach ($page->items() as $intent) {
-            try {
-                $this->reconcile($intent->operationId());
-                $count++;
-            } catch (\Throwable $error) {
-                $this->store->withPaymentLock($intent->paymentKey(), function () use ($intent) {
-                    $this->store->schedule($intent->operationId());
-                });
+        $processed = 0;
+        $now = new \DateTimeImmutable('now');
+        $cursor = null;
+        while ($processed < $budget) {
+            $pageLimit = min(100, $budget - $processed);
+            $page = $this->store->listDue($now, $pageLimit, $cursor);
+            $items = $page->items();
+            if ($items === []) {
+                break;
+            }
+            foreach ($items as $intent) {
+                $processed++;
+                try {
+                    $this->reconcile($intent->operationId());
+                    $count++;
+                } catch (\Throwable $error) {
+                    try {
+                        $this->store->withPaymentLock($intent->paymentKey(), function () use ($intent) {
+                            $this->store->schedule($intent->operationId());
+                        });
+                    } catch (\Throwable $scheduleError) {
+                        // Lock busy or unavailable; next cron run will retry.
+                    }
+                }
+            }
+            $cursor = $page->nextCursor();
+            if ($cursor === null) {
+                break;
             }
         }
         foreach ($this->store->unboundDue() as $row) {
@@ -238,9 +255,13 @@ class RefundAdapter implements NativeRefundProjectorInterface
                 $this->readUnbound($refund->withdrawalId(), $refund->invoiceId(), $refund->environment(), $refund->projectId(), $refund->mode());
                 $count++;
             } catch (\Throwable $error) {
-                $this->store->withPaymentLock($row['payment_key'], function () use ($row) {
-                    $this->store->deferUnbound($row['withdrawal_id']);
-                });
+                try {
+                    $this->store->withPaymentLock($row['payment_key'], function () use ($row) {
+                        $this->store->deferUnbound($row['withdrawal_id']);
+                    });
+                } catch (\Throwable $deferError) {
+                    // Lock busy or unavailable; next cron run will retry.
+                }
             }
         }
         return $count;
@@ -339,7 +360,7 @@ class RefundAdapter implements NativeRefundProjectorInterface
             } catch (\Throwable $error) {
                 $allowed = false;
             }
-            return ['message' => 'Full refund: open the order and click Credit Memo, then Refund Offline. On Paymos orders this button requests the refund through Paymos. Overpayment only: click Refund overpayment here; the order stays paid and stock is unchanged.',
+            return ['message' => (string) __('Full refund: open the order and click Credit Memo, then Refund Offline. On Paymos orders this button requests the refund through Paymos. Overpayment only: click Refund overpayment here; the order stays paid and stock is unchanged.'),
                 'order_id' => $orderId, 'order_increment_id' => (string) $mapping['order']['increment_id'],
                 'order_amount' => (string) $mapping['order']['grand_total'],
                 'order_currency' => (string) $mapping['order']['order_currency_code'], 'summary' => $summary,

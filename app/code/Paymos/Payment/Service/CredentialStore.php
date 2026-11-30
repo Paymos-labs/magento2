@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Paymos\Payment\Service;
 
+use Magento\Framework\App\Config\ReinitableConfigInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\App\Config\Storage\WriterInterface;
 use Magento\Framework\App\Cache\Type\Config as ConfigCache;
@@ -20,17 +21,20 @@ class CredentialStore
     private $writer;
     private $encryptor;
     private $cacheTypes;
+    private $reinitableConfig;
 
     public function __construct(
         ScopeConfigInterface $scopeConfig,
         WriterInterface $writer,
         EncryptorInterface $encryptor,
-        TypeListInterface $cacheTypes
+        TypeListInterface $cacheTypes,
+        ?ReinitableConfigInterface $reinitableConfig = null
     ) {
         $this->scopeConfig = $scopeConfig;
         $this->writer = $writer;
         $this->encryptor = $encryptor;
         $this->cacheTypes = $cacheTypes;
+        $this->reinitableConfig = $reinitableConfig;
     }
 
     public function loadCredentials(): array
@@ -67,6 +71,9 @@ class CredentialStore
     public function loadState(): array
     {
         $payload = $this->load(self::STATE_PATH);
+        if ($payload === []) {
+            return [];
+        }
         if (!isset($payload['schema'], $payload['expires_at'], $payload['state'])
             || (int) $payload['schema'] !== 1
             || !is_array($payload['state'])
@@ -80,7 +87,7 @@ class CredentialStore
     public function clearState(): void
     {
         $this->writer->delete(self::STATE_PATH);
-        $this->cacheTypes->cleanType(ConfigCache::TYPE_IDENTIFIER);
+        $this->cleanConfigCache();
     }
 
     private function load(string $path): array
@@ -104,6 +111,14 @@ class CredentialStore
             throw new \RuntimeException('Paymos protected data could not be serialized.');
         }
         $this->writer->save($path, $this->encryptor->encrypt($json));
+        $this->cleanConfigCache();
+    }
+
+    private function cleanConfigCache(): void
+    {
         $this->cacheTypes->cleanType(ConfigCache::TYPE_IDENTIFIER);
+        if ($this->reinitableConfig !== null) {
+            $this->reinitableConfig->reinit();
+        }
     }
 }

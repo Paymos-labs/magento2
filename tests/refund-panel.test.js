@@ -12,7 +12,7 @@ const html = execFileSync('php', ['-r',
     + '$method = new ReflectionMethod(\\Paymos\\Payment\\Block\\Adminhtml\\System\\Config\\ConnectionStatus::class, "_getElementHtml"); '
     + 'echo $method->invoke(paymos_m2_status_block(), new \\Magento\\Framework\\Data\\Form\\Element\\AbstractElement());',
 ], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' });
-const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][1][1];
+const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)][1][1];
 
 class Element {
     constructor() { this.value = ''; this.disabled = false; this.children = []; this.text = ''; }
@@ -26,21 +26,24 @@ function fixture(search = '') {
     const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
     elements.over.disabled = true;
     const requests = [];
+    const fetchOptions = [];
     const pending = [];
+    const loc = { search, href: 'https://admin.example/config' };
     vm.runInNewContext(script, {
         URLSearchParams,
         window: { FORM_KEY: 'test-form-key' },
-        location: { search },
+        location: loc,
         document: {
             getElementById: id => elements[id.replace('paymos-refund-', '')],
             createElement: () => new Element(),
         },
         fetch: (url, options) => {
+            fetchOptions.push(options);
             requests.push(Object.fromEntries(options.body));
             return new Promise((resolve, reject) => pending.push({ resolve, reject }));
         },
     });
-    return { ...elements, requests, pending };
+    return { ...elements, requests, fetchOptions, pending, loc };
 }
 
 function panel(id = 42) {
@@ -170,5 +173,28 @@ test('order selected in redirect URL still requires a completed load before acti
     assert.equal(f.over.disabled, true);
     await respond(f, panel());
     assert.equal(f.over.disabled, false);
+    assert.equal(f['order-summary'].textContent, '#100000042 · 100.0000 USD');
+});
+
+test('sends X-Requested-With header and redirects on expired admin session', async () => {
+    const f = fixture();
+    f.order.value = '42';
+    f.panel.onclick();
+    assert.equal(f.fetchOptions[0].headers['X-Requested-With'], 'XMLHttpRequest');
+    await respond(f, { ajaxExpired: true, ajaxRedirect: 'https://admin.example/login' });
+    assert.equal(f.loc.href, 'https://admin.example/login');
+    assert.equal(f.over.disabled, true);
+});
+
+test('pressing Enter in order input prevents config form submit and loads panel', async () => {
+    const f = fixture();
+    f.order.value = '42';
+    let prevented = false;
+    f.order.onkeydown({ key: 'Enter', preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].action, 'panel');
+    assert.equal(f.requests[0].order_id, '42');
+    await respond(f, panel());
     assert.equal(f['order-summary'].textContent, '#100000042 · 100.0000 USD');
 });

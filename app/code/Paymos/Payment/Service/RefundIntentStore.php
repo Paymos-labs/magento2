@@ -17,6 +17,12 @@ use Paymos\Plugin\VerifiedRefund;
 
 class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateStoreInterface
 {
+    /** Sentinel far-future timestamp for intents/observations that must no longer be polled. */
+    public const NEVER_DUE = 999999999999;
+
+    /** Bounded reorg-check horizon (72h) after which completed applied refunds stop polling. */
+    private const REORG_HORIZON_SECONDS = 259200;
+
     private $resource;
     private $db;
     private $clock;
@@ -73,6 +79,8 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
         } finally {
             try {
                 $this->db->fetchOne('SELECT RELEASE_LOCK(?)', [$name]);
+            } catch (\Throwable $e) {
+                // Never mask the original exception when the DB connection dropped.
             } finally {
                 $this->paymentKey = null;
                 $this->lockName = null;
@@ -355,18 +363,33 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
             $intent = $this->getIntent($operationId);
             $row = $this->db->fetchRow('SELECT * FROM ' . $this->table('intent') . ' WHERE operation_id = ?', [$operationId]);
             $now = $this->now()->getTimestamp();
-            if ($now - (int) $row['created_at'] > 86400
+            $age = $now - (int) $row['created_at'];
+            if ($age > 86400
                 && in_array($intent->cashState(), ['not_submitted', 'unknown', 'created', 'processing'], true)) {
                 $this->recordState($operationId, $intent->cashState(), RefundStates::NATIVE_REVIEW, 'refund_unresolved_24h');
                 $intent = $this->getIntent($operationId);
             }
-            $delays = [60, 120, 300, 900, 3600];
-            $delay = in_array($intent->cashState(), ['completed', 'failed', 'cancelled', 'review'], true)
-                ? 86400 : $delays[min((int) $row['poll_count'], 4)];
-            if ($intent->cashState() === 'completed' && $intent->projectionState() !== 'applied') {
-                $delay = 60;
+
+            $cashState = $intent->cashState();
+            $projectionState = $intent->projectionState();
+            if (in_array($cashState, ['failed', 'cancelled', 'review'], true)) {
+                $nextDue = self::NEVER_DUE;
+            } elseif ($cashState === 'completed') {
+                if ($projectionState === 'applied') {
+                    $nextDue = $age < self::REORG_HORIZON_SECONDS ? $now + 86400 : self::NEVER_DUE;
+                } elseif ($projectionState === RefundStates::NATIVE_REVIEW && $age >= self::REORG_HORIZON_SECONDS) {
+                    $nextDue = self::NEVER_DUE;
+                } else {
+                    $nextDue = $now + 60;
+                }
+            } elseif ($projectionState === RefundStates::NATIVE_REVIEW && $age >= self::REORG_HORIZON_SECONDS) {
+                $nextDue = self::NEVER_DUE;
+            } else {
+                $delays = [60, 120, 300, 900, 3600];
+                $nextDue = $now + $delays[min((int) $row['poll_count'], 4)];
             }
-            $this->db->update($this->table('intent'), ['next_due' => $now + $delay, 'poll_count' => (int) $row['poll_count'] + 1],
+
+            $this->db->update($this->table('intent'), ['next_due' => $nextDue, 'poll_count' => (int) $row['poll_count'] + 1],
                 ['operation_id = ?' => $operationId]);
         });
     }
@@ -424,8 +447,10 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
         }
         $this->assertLock($key);
         $old = $this->unbound($refund->withdrawalId());
+        $alreadyCompleted = false;
         if ($old !== null) {
             $pin = VerifiedRefund::fromStorage($this->decode($old['payload']));
+            $alreadyCompleted = $pin->status() === 'completed';
             if ($old['payment_key'] !== $key || $pin->invoiceId() !== $refund->invoiceId() || $pin->projectId() !== $refund->projectId()
                 || $pin->environment() !== $refund->environment() || $pin->mode() !== $refund->mode()
                 || $pin->externalOrderId() !== $refund->externalOrderId() || !\Paymos\Plugin\RefundRecipientIdentity::same($pin, $refund)
@@ -435,9 +460,17 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
                 throw new \RuntimeException('refund_unbound_evidence_conflict');
             }
         }
+        $now = $this->now()->getTimestamp();
+        if (in_array($refund->status(), ['failed', 'cancelled'], true)) {
+            $nextDue = self::NEVER_DUE;
+        } elseif ($refund->status() === 'completed') {
+            // Allow one 24h reorg check on first completion, then stop polling forever.
+            $nextDue = $alreadyCompleted ? self::NEVER_DUE : $now + 86400;
+        } else {
+            $nextDue = $now + 3600;
+        }
         $row = ['withdrawal_id' => $refund->withdrawalId(), 'payment_key' => $key, 'payload' => $this->encode($refund->toArray()),
-            'history_id' => $historyId, 'review_reason' => $reason, 'next_due' => $this->now()->getTimestamp()
-                + (in_array($refund->status(), ['completed', 'failed', 'cancelled'], true) ? 86400 : 3600)];
+            'history_id' => $historyId, 'review_reason' => $reason, 'next_due' => $nextDue];
         if ($old === null) {
             $this->db->insert($this->table('observation'), $row);
         } else {

@@ -9,16 +9,18 @@ use Magento\Framework\App\CsrfAwareActionInterface;
 use Magento\Framework\App\Request\Http as HttpRequest;
 use Magento\Framework\App\Request\InvalidRequestException;
 use Magento\Framework\App\RequestInterface;
-use Magento\Framework\App\Response\Http as HttpResponse;
+use Magento\Framework\Controller\Result\Raw as RawResult;
+use Magento\Framework\Controller\Result\RawFactory;
+use Paymos\Payment\Service\CallbackResult;
 use Paymos\Payment\Service\EventStore;
 use Paymos\Payment\Service\GeneratedConfigProvider;
 use Paymos\Payment\Service\InvoiceSnapshotRepository;
 use Paymos\Payment\Service\MagentoOrderGateway;
 use Paymos\Payment\Service\OrderMapper;
 use Paymos\Payment\Service\PaymosClientFactory;
+use Paymos\Payment\Service\RefundAdapter;
 use Paymos\Payment\Service\Settings;
 use Paymos\Payment\Service\WebhookProcessor;
-use Paymos\Payment\Service\RefundAdapter;
 
 /**
  * Receives signed Paymos webhooks at paymos/payment/callback.
@@ -48,8 +50,8 @@ class Callback implements HttpPostActionInterface, CsrfAwareActionInterface
     /** @var HttpRequest */
     private $request;
 
-    /** @var HttpResponse */
-    private $response;
+    /** @var RawFactory */
+    private $rawFactory;
 
     /** @var GeneratedConfigProvider */
     private $configProvider;
@@ -69,11 +71,12 @@ class Callback implements HttpPostActionInterface, CsrfAwareActionInterface
     /** @var Settings */
     private $settings;
 
+    /** @var RefundAdapter|null */
     private $refunds;
 
     public function __construct(
         HttpRequest $request,
-        HttpResponse $response,
+        RawFactory $rawFactory,
         GeneratedConfigProvider $configProvider,
         InvoiceSnapshotRepository $snapshots,
         EventStore $eventStore,
@@ -83,7 +86,7 @@ class Callback implements HttpPostActionInterface, CsrfAwareActionInterface
         ?RefundAdapter $refunds = null
     ) {
         $this->request = $request;
-        $this->response = $response;
+        $this->rawFactory = $rawFactory;
         $this->configProvider = $configProvider;
         $this->snapshots = $snapshots;
         $this->eventStore = $eventStore;
@@ -106,34 +109,40 @@ class Callback implements HttpPostActionInterface, CsrfAwareActionInterface
     }
 
     /**
-     * @return HttpResponse
+     * @return RawResult
      */
     public function execute()
     {
         $rawBody = (string) $this->request->getContent();
         $signature = $this->signatureHeader();
 
-        $processor = new WebhookProcessor(
-            $this->configProvider->get(),
-            $this->snapshots,
-            $this->eventStore,
-            new OrderMapper($this->orderGateway, $this->settings),
-            $this->clientFactory->asCallable(),
-            $this->refunds
-        );
+        try {
+            $processor = new WebhookProcessor(
+                $this->configProvider->get(),
+                $this->snapshots,
+                $this->eventStore,
+                new OrderMapper($this->orderGateway, $this->settings),
+                $this->clientFactory->asCallable(),
+                $this->refunds
+            );
 
-        // Always notify the customer on the paid invoice — this is the buyer's
-        // payment receipt. It must NOT be tied to the diagnostics flag.
-        $result = $processor->handle(
-            $rawBody,
-            $signature,
-            true
-        );
+            // Always notify the customer on the paid invoice — this is the buyer's
+            // payment receipt. It must NOT be tied to the diagnostics flag.
+            $result = $processor->handle(
+                $rawBody,
+                $signature,
+                true
+            );
+        } catch (\Throwable $e) {
+            $this->orderGateway->logFailure('Paymos webhook bootstrap failed.', ['error' => $e->getMessage()]);
+            $result = new CallbackResult(500, 'Configuration error');
+        }
 
-        return $this->response
+        return $this->rawFactory->create()
             ->setHttpResponseCode($result->httpCode())
-            ->setHeader('Content-Type', 'text/plain', true)
-            ->setBody($result->message());
+            ->setHeader('Content-Type', 'text/plain; charset=utf-8', true)
+            ->setHeader('Cache-Control', 'no-store', true)
+            ->setContents($result->message());
     }
 
     /**

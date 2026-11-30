@@ -50,9 +50,14 @@ class Manage extends Action implements HttpPostActionInterface
             } else {
                 throw new \RuntimeException('refund_action_unsupported');
             }
-            return $result->setData(['message' => 'Current refund status is below.', 'operation' => $this->adapter->publicState($intent)]);
+            return $result->setData([
+                'message' => (string) __('Current refund status is below.'),
+                'operation' => $this->adapter->publicState($intent),
+            ]);
         } catch (\Throwable $error) {
-            return $result->setHttpResponseCode(400)->setData(['error' => 'The request failed. Check that the order ID matches the order page URL and that the order was paid with Paymos, then reload the page and try again.']);
+            return $result->setHttpResponseCode(400)->setData([
+                'error' => (string) __('The request failed. Check that the order ID matches the order page URL and that the order was paid with Paymos, then reload the page and try again.'),
+            ]);
         }
     }
 }

@@ -148,10 +148,12 @@ class WebhookProcessor
 
         if ($this->requiresReverseVerify($event)) {
             $result = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, [
+                'invoice_id' => (string) $row['paymos_invoice_id'],
                 'project_id' => (string) $row['project_id'],
                 'external_order_id' => (string) $row['external_order_id'],
                 'amount' => (string) $row['amount'],
                 'currency' => (string) $row['currency'],
+                'environment' => $environment,
             ]);
 
             if (!$result->isVerified()) {
@@ -243,7 +245,7 @@ class WebhookProcessor
     {
         $isTest = $event->isTest();
         if ($isTest === null) {
-            return;
+            throw new \UnexpectedValueException('Webhook payload is missing the environment flag.');
         }
 
         if ($environment === 'sandbox' && $isTest !== true) {
@@ -262,6 +264,7 @@ class WebhookProcessor
             StatusMapper::ACTION_PAYMENT_COMPLETE,
             StatusMapper::ACTION_FAIL_ORDER,
             StatusMapper::ACTION_CANCEL_ORDER,
+            StatusMapper::ACTION_NOTE_PAID_LATE,
         ], true);
     }
 

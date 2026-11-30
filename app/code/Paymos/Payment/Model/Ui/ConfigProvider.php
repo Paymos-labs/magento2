@@ -6,7 +6,7 @@ namespace Paymos\Payment\Model\Ui;
 
 use Magento\Checkout\Model\ConfigProviderInterface;
 use Magento\Framework\UrlInterface;
-use Magento\Payment\Gateway\Config\Config as GatewayConfig;
+use Paymos\Payment\Gateway\Config\Config as GatewayConfig;
 
 /**
  * Exposes the Paymos payment method to the Knockout checkout: its display title
@@ -36,9 +36,9 @@ class ConfigProvider implements ConfigProviderInterface
      */
     public function getConfig(): array
     {
-        $title = (string) $this->gatewayConfig->getValue('title');
+        $title = trim((string) $this->gatewayConfig->getValue('title'));
         if ($title === '') {
-            $title = 'Pay with crypto (Paymos)';
+            $title = (string) __('Pay with crypto (Paymos)');
         }
 
         return [

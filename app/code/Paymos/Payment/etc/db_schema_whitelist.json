@@ -3,6 +3,7 @@
         "column": {
             "event_id": true,
             "owner_token": true,
+            "is_committed": true,
             "expires_at": true,
             "created_at": true
         },
@@ -36,7 +37,8 @@
             "PAYMOS_PAYMENT_INVOICE_PAYMOS_INVOICE_ID": true
         },
         "index": {
-            "PAYMOS_PAYMENT_INVOICE_ORDER_ID": true
+            "PAYMOS_PAYMENT_INVOICE_ORDER_ID": true,
+            "PAYMOS_PAYMENT_INVOICE_STATUS_CREATED_AT": true
         }
     },
     "paymos_refund_installation": {

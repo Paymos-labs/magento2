@@ -8,8 +8,9 @@
  * placed and the buyer would land on the default success page instead of paying.
  */
 define([
-    'Magento_Checkout/js/view/payment/default'
-], function (Component) {
+    'Magento_Checkout/js/view/payment/default',
+    'Magento_Checkout/js/model/full-screen-loader'
+], function (Component, fullScreenLoader) {
     'use strict';
 
     return Component.extend({
@@ -22,14 +23,17 @@ define([
          * @returns {String}
          */
         getTitle: function () {
-            return window.checkoutConfig.payment.paymos.title;
+            var config = window.checkoutConfig && window.checkoutConfig.payment && window.checkoutConfig.payment.paymos;
+
+            return (config && config.title) || this._super();
         },
 
         /**
          * Redirect to the Paymos hosted checkout after the order is placed.
          */
         afterPlaceOrder: function () {
-            window.location.replace(window.checkoutConfig.payment.paymos.redirectUrl);
+            fullScreenLoader.startLoader();
+            window.location.assign(window.checkoutConfig.payment.paymos.redirectUrl);
         }
     });
 });

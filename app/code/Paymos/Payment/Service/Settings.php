@@ -32,6 +32,20 @@ class Settings
     }
 
     /**
+     * @param int|string|null $websiteId
+     */
+    public function modeForWebsite($websiteId): string
+    {
+        $value = $this->scopeConfig->getValue(
+            'payment/' . ConfigProvider::CODE . '/mode',
+            ScopeInterface::SCOPE_WEBSITES,
+            $websiteId
+        );
+
+        return ($value === null ? '' : trim((string) $value)) === 'live' ? 'live' : 'sandbox';
+    }
+
+    /**
      * @param int|string|null $storeId
      */
     public function newOrderStatus($storeId = null): string

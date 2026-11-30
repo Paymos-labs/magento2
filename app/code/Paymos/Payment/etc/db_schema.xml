@@ -21,6 +21,7 @@
     <table name="paymos_payment_event" resource="default" engine="innodb" comment="Paymos processed webhook events (dedup)">
         <column xsi:type="varchar" name="event_id" nullable="false" length="128" comment="Paymos webhook event id (evt_...)"/>
         <column xsi:type="varchar" name="owner_token" nullable="false" length="32" default="" comment="Random owner token fencing commit/release to the delivery that reserved the row (A10-02)"/>
+        <column xsi:type="smallint" name="is_committed" padding="5" unsigned="true" nullable="false" default="0" comment="1 once the webhook delivery committed the event, 0 while in-flight"/>
         <column xsi:type="int" name="expires_at" padding="10" unsigned="true" nullable="false" default="0" comment="Unix time the dedup row may be pruned (short reservation until commit, then full window)"/>
         <column xsi:type="timestamp" name="created_at" on_update="false" nullable="false" default="CURRENT_TIMESTAMP" comment="Row creation time"/>
         <constraint xsi:type="primary" referenceId="PRIMARY">
@@ -58,6 +59,10 @@
         <index referenceId="PAYMOS_PAYMENT_INVOICE_ORDER_ID" indexType="btree">
             <column name="order_id"/>
         </index>
+        <index referenceId="PAYMOS_PAYMENT_INVOICE_STATUS_CREATED_AT" indexType="btree">
+            <column name="status"/>
+            <column name="created_at"/>
+        </index>
     </table>
     <table name="paymos_refund_installation" resource="sales" engine="innodb" comment="Paymos refund installation">
         <column xsi:type="smallint" name="entity_id" unsigned="true" nullable="false" comment="entity_id"/>
@@ -72,7 +77,7 @@
         <column xsi:type="varchar" name="payment_key" length="128" nullable="false" comment="payment_key"/>
         <column xsi:type="varchar" name="external_order_id" length="200" nullable="false" comment="external_order_id"/>
         <column xsi:type="varchar" name="withdrawal_id" length="128" nullable="true" comment="withdrawal_id"/>
-        <column xsi:type="text" name="payload" nullable="false" comment="payload"/>
+        <column xsi:type="mediumtext" name="payload" nullable="false" comment="payload"/>
         <column xsi:type="bigint" name="created_at" unsigned="true" nullable="false" comment="created_at"/>
         <column xsi:type="bigint" name="next_due" unsigned="true" nullable="false" comment="next_due"/>
         <column xsi:type="int" name="poll_count" unsigned="true" nullable="false" default="0" comment="poll_count"/>
@@ -86,7 +91,7 @@
     <table name="paymos_refund_projection" resource="sales" engine="innodb" comment="Paymos native refund markers">
         <column xsi:type="varchar" name="operation_id" length="36" nullable="false" comment="operation_id"/>
         <column xsi:type="varchar" name="payment_key" length="128" nullable="false" comment="payment_key"/>
-        <column xsi:type="text" name="result" nullable="false" comment="result"/>
+        <column xsi:type="mediumtext" name="result" nullable="false" comment="result"/>
         <constraint xsi:type="primary" referenceId="PRIMARY"><column name="operation_id"/></constraint>
     </table>
     <table name="sales_creditmemo" resource="sales" engine="innodb" comment="Sales Flat Creditmemo">
@@ -100,7 +105,7 @@
     <table name="paymos_refund_observation" resource="sales" engine="innodb" comment="Paymos unbound verified cash observations">
         <column xsi:type="varchar" name="withdrawal_id" nullable="false" length="128" comment="Provider refund id"/>
         <column xsi:type="varchar" name="payment_key" nullable="false" length="128" comment="Native payment key"/>
-        <column xsi:type="text" name="payload" nullable="false" comment="Verified snapshot"/>
+        <column xsi:type="mediumtext" name="payload" nullable="false" comment="Verified snapshot"/>
         <column xsi:type="varchar" name="history_id" nullable="true" length="64" comment="Cash note id"/>
         <column xsi:type="varchar" name="review_reason" nullable="true" length="128" comment="Review reason"/>
         <column xsi:type="bigint" name="next_due" nullable="false" unsigned="true" comment="Next read time"/>

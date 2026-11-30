@@ -605,6 +605,7 @@ function test_magento_redirect_extracts_visible_items_and_handles_fractional_fal
             public function getResource() { return $this; }
             public function load($order, $id) { return $this; }
             public function getState() { return 'new'; }
+            public function getPayment() { return new class { public function getMethod() { return 'paymos'; } }; }
             public function getTotalPaid() { return '0'; }
             public function getTotalRefunded() { return '0'; }
             public function getId() { return 42; }

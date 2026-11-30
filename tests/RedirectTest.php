@@ -20,16 +20,39 @@ final class RedirectTestOrder extends \Magento\Sales\Model\Order
 
     /** @var bool */
     public $cancelled = false;
-    public $state = 'new';
+    /** @var bool */
+    public $cancelEventFired = false;
+    public $state = 'payment_review';
+    public $status = 'pending_payment';
     public $totalPaid = '0';
     public $saves = 0;
     public $onReload;
+    /** @var array<int, string> */
+    public $timeline = array();
+    /** @var object */
+    public $payment;
     /** @var array<int, object> */
     public $items = array();
+
+    public function __construct(string $method = 'paymos')
+    {
+        $this->payment = new class($method) {
+            public $method;
+            public $pending = true;
+            public function __construct(string $method) { $this->method = $method; }
+            public function getMethod() { return $this->method; }
+            public function setIsTransactionPending($pending) { $this->pending = (bool) $pending; return $this; }
+        };
+    }
+
     public function reset() { return $this; }
     public function getResource() { return $this; }
     public function load($order, $id) { if ($this->onReload) { ($this->onReload)($this); } return $this; }
     public function getState() { return $this->state; }
+    public function setState($state) { $this->state = (string) $state; return $this; }
+    public function isPaymentReview() { return $this->state === self::STATE_PAYMENT_REVIEW; }
+    public function isCanceled() { return $this->state === self::STATE_CANCELED; }
+    public function getPayment() { return $this->payment; }
     public function getTotalPaid() { return $this->totalPaid; }
     public function getTotalRefunded() { return '0'; }
     public function getAllVisibleItems() { return $this->items; }
@@ -41,21 +64,49 @@ final class RedirectTestOrder extends \Magento\Sales\Model\Order
     public function getOrderCurrencyCode() { return 'USD'; }
     public function getCustomerId() { return 77; }
     public function getStoreId() { return 1; }
-    public function getStatus() { return 'pending'; }
-    public function setStatus($status) { return $this; }
+    public function getStatus() { return $this->status; }
+    public function setStatus($status) { $this->status = (string) $status; return $this; }
     public function addCommentToStatusHistory($comment, $status = false) { $this->comments[] = (string) $comment; return $this; }
-    public function save() { $this->saves++; return $this; }
-    public function canCancel() { return true; }
-    public function registerCancellation($comment = '') { $this->cancelled = true; $this->comments[] = (string) $comment; return $this; }
+    public function save() { $this->saves++; $this->timeline[] = 'save'; return $this; }
+    /** Real Magento 2 Order::canCancel() returns false while isPaymentReview() or isCanceled(). */
+    public function canCancel() { return !$this->isCanceled() && !$this->isPaymentReview(); }
+    public function cancel()
+    {
+        if (!$this->canCancel()) {
+            return $this;
+        }
+        $this->cancelled = true;
+        $this->cancelEventFired = true;
+        $this->state = self::STATE_CANCELED;
+        $this->status = 'canceled';
+        $this->timeline[] = 'cancel';
+        return $this;
+    }
+    public function registerCancellation($comment = '')
+    {
+        $this->cancelled = true;
+        $this->state = self::STATE_CANCELED;
+        $this->comments[] = (string) $comment;
+        $this->timeline[] = 'registerCancellation';
+        return $this;
+    }
 }
 
 final class RedirectTestSession extends \Magento\Checkout\Model\Session
 {
     /** @var RedirectTestOrder */
     private $order;
+    /** @var int */
+    public $restoreCount = 0;
 
     public function __construct(RedirectTestOrder $order) { $this->order = $order; }
     public function getLastRealOrder() { return $this->order; }
+    public function restoreQuote()
+    {
+        $this->restoreCount++;
+        $this->order->timeline[] = 'restoreQuote';
+        return true;
+    }
 }
 
 final class RedirectTestMessages implements \Magento\Framework\Message\ManagerInterface

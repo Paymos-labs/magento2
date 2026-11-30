@@ -12,6 +12,7 @@
         xsi:noNamespaceSchemaLocation="urn:magento:framework:Module/etc/module.xsd">
     <module name="Paymos_Payment">
         <sequence>
+            <module name="Magento_Backend"/>
             <module name="Magento_Sales"/>
             <module name="Magento_Payment"/>
             <module name="Magento_Checkout"/>

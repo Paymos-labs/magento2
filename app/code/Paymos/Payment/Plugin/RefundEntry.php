@@ -55,17 +55,40 @@ class RefundEntry
             $this->adapter->submit($orderId, 'full', (string) $this->request->getParam('paymos_refund_token'), $input, $invoiceId);
         } catch (\Throwable $error) {
             $this->logger->warning('Paymos credit memo refused', ['order_id' => $orderId, 'reason' => $error->getMessage()]);
-            $reconnect = in_array($error->getMessage(), ['refund_reconnect_required', 'refunds_not_enabled'], true);
-            $this->messages->addErrorMessage($reconnect
-                ? __('Refunds through Paymos are not available for this connection right now. Click Connect Paymos below to reconnect, then create the credit memo again.')
-                : __('Magento did not save this credit memo. To go through Paymos, the credit memo must cover the full order, with no adjustments and no comment. Refunds already started for this order are listed under Paymos refunds below.'));
+            $reason = $error->getMessage();
+            if (in_array($reason, ['refund_reconnect_required', 'refunds_not_enabled'], true)) {
+                $message = __('Refunds through Paymos are not available for this connection right now. Click Connect Paymos below to reconnect, then create the credit memo again.');
+            } elseif (in_array($reason, ['refund_native_connection_unsupported', 'refund_native_requires_innodb', 'refund_native_resource_requires_verification'], true)) {
+                $message = __('Magento did not save this credit memo because this order or store database configuration cannot be refunded automatically through Paymos (for example, split database or store credit / gift card balance applied to the order).');
+            } else {
+                $message = __('Magento did not save this credit memo. To go through Paymos, the credit memo must cover the full order, with no adjustments and no comment. Refunds already started for this order are listed under Paymos refunds below.');
+            }
+            $this->messages->addErrorMessage($message);
             // Pending and refusal both return to the Paymos panel; native Save never runs.
-            return $this->redirects->create()->setPath('adminhtml/system_config/edit',
-                ['section' => 'payment', 'paymos_order_id' => $orderId]);
+            [$path, $params] = $this->redirectTarget($orderId);
+            return $this->redirects->create()->setPath($path, $params);
         }
         $this->messages->addNoticeMessage(__('Full refund requested through Paymos. Magento saves the credit memo only after the refund completes. See its status under Paymos refunds below.'));
-        return $this->redirects->create()->setPath('adminhtml/system_config/edit',
-            ['section' => 'payment', 'paymos_order_id' => $orderId]);
+        [$path, $params] = $this->redirectTarget($orderId);
+        return $this->redirects->create()->setPath($path, $params);
+    }
+
+    /**
+     * Route creditmemo-only admins (without Magento_Config::config) to the
+     * dedicated Magento_Sales::creditmemo refund panel instead of 403ing on
+     * System Configuration.
+     *
+     * @return array{0: string, 1: array<string, mixed>}
+     */
+    private function redirectTarget(int $orderId): array
+    {
+        if ($this->authorization->isAllowed('Magento_Config::config')) {
+            return ['adminhtml/system_config/edit', ['section' => 'payment', 'paymos_order_id' => $orderId]];
+        }
+        if ($this->authorization->isAllowed('Magento_Sales::creditmemo')) {
+            return ['paymos/refund/panel', ['paymos_order_id' => $orderId]];
+        }
+        return ['sales/order/view', ['order_id' => $orderId]];
     }
 
     public function afterToHtml($subject, string $html): string
