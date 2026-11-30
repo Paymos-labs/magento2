@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.13] - 2026-11-30
+
+- chore: rebuild canonical CMS package
+
 ## [1.12.12] - 2026-11-30
 
 - fix(plugins): harden all 12 CMS plugins, SDKs, and WordPress live CI gate to 10/10
