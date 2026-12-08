@@ -763,3 +763,70 @@ function test_magento_redirect_extracts_visible_items_and_handles_fractional_fal
     assertFalseValue(array_key_exists('products', $fractionalInvoices->createPayloads[0]), 'Fractional qty_ordered must fall back to amount-only.');
     assertSameValue('35', $fractionalInvoices->createPayloads[0]['amount'], 'Fallback preserves Magento grand total.');
 }
+
+function test_m2_checkout_persists_pending_intent_before_post_and_recovers_after_timeout_bug1198()
+{
+    $snapshots = new InMemorySnapshotRepository();
+    $attempts = 0;
+    $cancelled = array();
+    $payloads = array();
+    $clientFactory = static function () use (&$attempts, &$cancelled, &$payloads, $snapshots) {
+        return new class($attempts, $cancelled, $payloads, $snapshots) {
+            private $attempts;
+            private $cancelled;
+            private $payloads;
+            private $snapshots;
+            public function __construct(&$attempts, &$cancelled, &$payloads, $snapshots)
+            {
+                $this->attempts = &$attempts;
+                $this->cancelled = &$cancelled;
+                $this->payloads = &$payloads;
+                $this->snapshots = $snapshots;
+            }
+            public function invoices() { return $this; }
+            public function create(array $payload)
+            {
+                $this->attempts++;
+                $this->payloads[] = $payload;
+                if ($this->attempts === 1) {
+                    // Pending intent MUST already be persisted before HTTP POST leaves the process.
+                    $pending = $this->snapshots->findByExternalOrderId($payload['external_order_id']);
+                    assertTrueValue(is_array($pending) && $pending['status'] === 'creating', 'Pending intent must be saved before HTTP POST.');
+                    throw new \RuntimeException('simulated network timeout after server created invoice');
+                }
+                if ($this->attempts === 2) {
+                    return array('invoice_id' => 'inv_recovered_1', 'payment_url' => 'https://paymos.test/pay/inv_recovered_1', 'status' => 'awaiting_client');
+                }
+                return array('invoice_id' => 'inv_renewed_2', 'payment_url' => 'https://paymos.test/pay/inv_renewed_2', 'status' => 'awaiting_client');
+            }
+            public function cancel(string $invoiceId, string $reason)
+            {
+                $this->cancelled[] = $invoiceId;
+                return array('invoice_id' => $invoiceId, 'status' => 'cancelled');
+            }
+            public function get(string $invoiceId)
+            {
+                return array('invoice_id' => $invoiceId, 'status' => 'awaiting_client');
+            }
+        };
+    };
+
+    $processor = new CheckoutProcessor(Config::fromArray(paymos_m2_generated_config()), $snapshots, $clientFactory);
+    $threw = false;
+    try {
+        $processor->createOrReuse(paymos_m2_order(array('amount' => '100.00')));
+    } catch (\RuntimeException $e) {
+        $threw = true;
+    }
+    assertTrueValue($threw, 'First attempt fails with lost HTTP response.');
+
+    // Order total changes before retry -> MUST replay original tuple ('100.00', '100000001-0') first,
+    // recover inv_recovered_1, cancel it, and ONLY THEN create inv_renewed_2 under '100000001-1'.
+    $result = $processor->createOrReuse(paymos_m2_order(array('amount' => '125.00')));
+    assertSameValue('inv_renewed_2', $result['invoice_id'], 'Recovered invoice is closed before issuing renewed invoice.');
+    assertSameValue('100000001-0', $payloads[1]['external_order_id'], 'Replay uses exact original external_order_id.');
+    assertSameValue('100', $payloads[1]['amount'], 'Replay uses exact original amount.');
+    assertSameValue(array('inv_recovered_1'), $cancelled, 'Recovered invoice must be closed before renewal.');
+    assertSameValue('100000001-1', $payloads[2]['external_order_id'], 'Renewed invoice uses bumped external_order_id.');
+    assertSameValue('125', $payloads[2]['amount'], 'Renewed invoice uses new order amount.');
+}

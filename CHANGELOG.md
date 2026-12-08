@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.15] - 2026-12-08
+
+- fix(wave4b2): CMS pre-POST create durability, Drupal external refund backoff & uninstall invoice-history guards (BUG-1198)
+
 ## [1.12.14] - 2026-12-08
 
 - chore: bundle Paymos PHP SDK v1.13.3

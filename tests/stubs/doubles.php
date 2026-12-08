@@ -425,6 +425,13 @@ final class InMemorySnapshotRepository implements SnapshotRepositoryInterface
 
     public function save(array $row)
     {
+        foreach ($this->rows as $i => $existing) {
+            if ((string) $existing['external_order_id'] === (string) $row['external_order_id']
+                && (string) ($existing['status'] ?? '') === 'creating') {
+                $this->rows[$i] = $row;
+                return;
+            }
+        }
         $this->rows[] = $row;
     }
 
@@ -467,7 +474,7 @@ final class InMemorySnapshotRepository implements SnapshotRepositoryInterface
 
     public function findUnpaidRecent(int $limit, int $createdAfterUnix)
     {
-        $terminal = array('paid', 'paid_over', 'underpaid', 'expired', 'cancelled');
+        $terminal = array('paid', 'paid_over', 'underpaid', 'expired', 'cancelled', 'creating', 'create_failed');
         $out = array();
         foreach ($this->rows as $row) {
             if (!in_array((string) $row['status'], $terminal, true)) {

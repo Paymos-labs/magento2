@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/magento2-paymos",
-  "source_commit": "9dbcea15f7f44ba8059bae6e642a2d7120c6b353",
-  "version": "1.12.14"
+  "source_commit": "e647c2ade7f775d0bfd0a3d6b959c16c08e49fb2",
+  "version": "1.12.15"
 }

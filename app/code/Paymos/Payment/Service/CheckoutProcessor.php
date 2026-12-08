@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Paymos\Payment\Service;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\NotFoundException;
+use Paymos\Exception\ValidationException;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\InvoicePresentation;
 use Paymos\Plugin\InvoiceRenewal;
@@ -70,7 +72,11 @@ class CheckoutProcessor
         }
 
         $existing = $this->snapshots->findByOrderId($orderId);
-        if (is_array($existing) && $this->snapshotMatches($existing, $amount, $currency, $environment, $env->projectId())
+        if (is_array($existing) && self::isPendingIntent($existing)) {
+            $existing = $this->recoverPendingIntent($order, $existing);
+        }
+        if (is_array($existing) && (string) ($existing['status'] ?? '') !== 'create_failed'
+            && $this->snapshotMatches($existing, $amount, $currency, $environment, $env->projectId())
             && $this->keepsExistingInvoice($existing, $environment)) {
             return [
                 'invoice_id' => (string) $existing['paymos_invoice_id'],
@@ -79,7 +85,7 @@ class CheckoutProcessor
             ];
         }
 
-        if (is_array($existing)) {
+        if (is_array($existing) && (string) ($existing['status'] ?? '') !== 'create_failed') {
             $this->closeBeforeReplacing($existing);
         }
 
@@ -103,8 +109,101 @@ class CheckoutProcessor
             $payload['products'] = $products;
         }
 
-        $response = $this->client($environment)->invoices()->create($payload);
+        $pendingRow = [
+            'order_id' => $orderId,
+            'order_increment_id' => $incrementId,
+            'external_order_id' => $externalOrderId,
+            'paymos_invoice_id' => 'pending:' . $externalOrderId,
+            'environment' => $environment,
+            'project_id' => $env->projectId(),
+            'amount' => $amount,
+            'currency' => $currency,
+            'payment_url' => '',
+            'status' => 'creating',
+            'renew_count' => $renewCount,
+        ];
+        // Persist the pending create intent BEFORE the HTTP POST so a lost
+        // response or process crash replays this exact tuple instead of minting
+        // a second invoice under a new key.
+        $this->snapshots->save($pendingRow);
 
+        try {
+            $response = $this->client($environment)->invoices()->create($payload);
+        } catch (\Throwable $e) {
+            if (self::isDefinitiveCreateRejection($e)) {
+                $pendingRow['status'] = 'create_failed';
+                $this->snapshots->save($pendingRow);
+            }
+            throw $e;
+        }
+
+        $saved = $this->bindCreatedInvoice($pendingRow, $response);
+
+        return [
+            'invoice_id' => (string) $saved['paymos_invoice_id'],
+            'payment_url' => (string) $saved['payment_url'],
+            'reused' => false,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private static function isPendingIntent(array $row): bool
+    {
+        return (string) ($row['status'] ?? '') === 'creating'
+            || strpos((string) ($row['paymos_invoice_id'] ?? ''), 'pending:') === 0;
+    }
+
+    private static function isDefinitiveCreateRejection(\Throwable $e): bool
+    {
+        return $e instanceof ValidationException
+            || ($e instanceof ApiException && $e->statusCode() === 422);
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     * @param array<string, mixed> $intent
+     * @return array<string, mixed>
+     */
+    private function recoverPendingIntent(array $order, array $intent): array
+    {
+        $payload = [
+            'project_id' => (string) $intent['project_id'],
+            'amount' => (string) $intent['amount'],
+            'currency' => (string) $intent['currency'],
+            'external_order_id' => (string) $intent['external_order_id'],
+        ];
+        $clientId = $this->clientId($order);
+        if ($clientId !== '') {
+            $payload['client_id'] = $clientId;
+        }
+        $products = $this->normalizeProducts($order);
+        if ($products !== null) {
+            $payload['products'] = $products;
+        }
+
+        try {
+            $response = $this->client((string) $intent['environment'])->invoices()->create($payload);
+        } catch (\Throwable $e) {
+            if (self::isDefinitiveCreateRejection($e)) {
+                $intent['status'] = 'create_failed';
+                $this->snapshots->save($intent);
+                return $intent;
+            }
+            throw $e;
+        }
+
+        return $this->bindCreatedInvoice($intent, $response);
+    }
+
+    /**
+     * @param array<string, mixed> $intent
+     * @param array<string, mixed> $response
+     * @return array<string, mixed>
+     */
+    private function bindCreatedInvoice(array $intent, array $response): array
+    {
         $paymosInvoiceId = $this->responseField($response, ['invoice_id']);
         $paymentUrl = $this->responseField($response, ['payment_url']);
         if ($paymosInvoiceId === '' || $paymentUrl === '') {
@@ -112,28 +211,15 @@ class CheckoutProcessor
         }
 
         $status = $this->responseField($response, ['status']);
+        $saved = $intent;
+        $saved['paymos_invoice_id'] = $paymosInvoiceId;
+        $saved['payment_url'] = $paymentUrl;
+        // An idempotent retry after a lost create response may already be
+        // paid. This snapshot has not applied ANY native decision yet.
+        $saved['status'] = StatusMapper::isFinalStatus($status) ? 'awaiting_client' : ($status !== '' ? $status : 'created');
+        $this->snapshots->save($saved);
 
-        $this->snapshots->save([
-            'order_id' => $orderId,
-            'order_increment_id' => $incrementId,
-            'external_order_id' => $externalOrderId,
-            'paymos_invoice_id' => $paymosInvoiceId,
-            'environment' => $environment,
-            'project_id' => $env->projectId(),
-            'amount' => $amount,
-            'currency' => $currency,
-            'payment_url' => $paymentUrl,
-            // An idempotent retry after a lost create response may already be
-            // paid. This snapshot has not applied ANY native decision yet.
-            'status' => StatusMapper::isFinalStatus($status) ? 'awaiting_client' : ($status !== '' ? $status : 'created'),
-            'renew_count' => $renewCount,
-        ]);
-
-        return [
-            'invoice_id' => $paymosInvoiceId,
-            'payment_url' => $paymentUrl,
-            'reused' => false,
-        ];
+        return $saved;
     }
 
     /**

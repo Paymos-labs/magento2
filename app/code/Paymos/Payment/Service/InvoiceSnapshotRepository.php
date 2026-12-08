@@ -83,10 +83,17 @@ class InvoiceSnapshotRepository implements SnapshotRepositoryInterface
             'renew_count' => (int) $row['renew_count'],
         ];
 
-        // A fresh invoice for the same order (renewed after an amount change)
-        // carries a new external_order_id and paymos_invoice_id, so insert a new
-        // row; updating in place would lose the prior invoice's snapshot used by
-        // a late webhook for that older invoice.
+        // If a pre-POST pending intent row already exists for this exact
+        // external_order_id (status = 'creating'), update it in place once the
+        // server response arrives. Renewals carry a new external_order_id and
+        // always insert a new row so prior invoice snapshots stay intact for
+        // late webhooks.
+        $existing = $this->findByExternalOrderId($data['external_order_id']);
+        if (is_array($existing) && (string) ($existing['status'] ?? '') === 'creating') {
+            $connection->update($table, $data, ['external_order_id = ?' => $data['external_order_id']]);
+            return;
+        }
+
         $connection->insert($table, $data);
     }
 
@@ -158,7 +165,7 @@ class InvoiceSnapshotRepository implements SnapshotRepositoryInterface
 
         $select = $connection->select()
             ->from($table)
-            ->where('status NOT IN (?)', ['paid', 'paid_over', 'underpaid', 'expired', 'cancelled']);
+            ->where('status NOT IN (?)', ['paid', 'paid_over', 'underpaid', 'expired', 'cancelled', 'creating', 'create_failed']);
 
         if (method_exists($connection, 'quoteInto')) {
             $recentCond = $connection->quoteInto('created_at >= ?', $recentCutoff);
