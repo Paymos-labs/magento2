@@ -67,7 +67,37 @@ class Start extends Action implements HttpPostActionInterface
                 'interval' => $state['interval'],
             ]);
         } catch (\Throwable $exception) {
-            return $json->setHttpResponseCode(400)->setData(['error' => $exception->getMessage()]);
+            return $json->setHttpResponseCode(400)->setData(['error' => self::safeConnectError($exception)]);
         }
+    }
+
+    private static function safeConnectError(\Throwable $exception): string
+    {
+        $fallback = 'Paymos connection failed.';
+        if (!$exception instanceof \RuntimeException && !$exception instanceof \InvalidArgumentException) {
+            return $fallback;
+        }
+
+        $message = trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $exception->getMessage()));
+        $allowedExact = [
+            (string) __('Default Magento store view was not found.'),
+            (string) __('Magento base URL must use HTTPS.'),
+            'Paymos CMS and HTTPS store URL are required.',
+            'Paymos connection could not be started.',
+            'Paymos returned an invalid device authorization response.',
+            'Paymos returned an untrusted verification URL.',
+            'Paymos connection failed.',
+        ];
+        if (in_array($message, $allowedExact, true)) {
+            return $message;
+        }
+        if (strpos($message, 'Paymos connection failed: ') === 0) {
+            $detail = trim(substr($message, strlen('Paymos connection failed: ')));
+            if ($detail !== '' && strlen($detail) <= 240) {
+                return 'Paymos connection failed: ' . $detail;
+            }
+        }
+
+        return $fallback;
     }
 }

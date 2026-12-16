@@ -79,7 +79,38 @@ class Poll extends Action implements HttpPostActionInterface
             $this->credentialStore->clearState();
             throw new \RuntimeException((string) __('Paymos connection was denied or expired.'));
         } catch (\Throwable $exception) {
-            return $json->setHttpResponseCode(400)->setData(['error' => $exception->getMessage()]);
+            return $json->setHttpResponseCode(400)->setData(['error' => self::safeConnectError($exception)]);
         }
+    }
+
+    private static function safeConnectError(\Throwable $exception): string
+    {
+        $fallback = 'Paymos connection failed.';
+        if (!$exception instanceof \RuntimeException && !$exception instanceof \InvalidArgumentException) {
+            return $fallback;
+        }
+
+        $message = trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $exception->getMessage()));
+        $allowedExact = [
+            (string) __('Default Magento store view was not found.'),
+            (string) __('No active Paymos connection request.'),
+            (string) __('Paymos connection response does not match this Magento store.'),
+            (string) __('Paymos connection was denied or expired.'),
+            'Paymos device code is required.',
+            'Paymos returned no CMS configuration.',
+            'Paymos returned an invalid CMS configuration.',
+            'Paymos connection failed.',
+        ];
+        if (in_array($message, $allowedExact, true)) {
+            return $message;
+        }
+        if (strpos($message, 'Paymos connection failed: ') === 0) {
+            $detail = trim(substr($message, strlen('Paymos connection failed: ')));
+            if ($detail !== '' && strlen($detail) <= 240) {
+                return 'Paymos connection failed: ' . $detail;
+            }
+        }
+
+        return $fallback;
     }
 }
