@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.17] - 2026-12-26
+
+- chore: bundle Paymos PHP SDK v1.13.4
+
 ## [1.12.16] - 2026-12-16
 
 - fix(plugins): sanitize raw exception messages in legacy CMS HTTP controllers and promote addons.ddev.com LIVE
