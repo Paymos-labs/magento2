@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.18] - 2026-12-27
+
+- chore: bundle Paymos PHP SDK v1.14.0
+
 ## [1.12.17] - 2026-12-26
 
 - chore: bundle Paymos PHP SDK v1.13.4
