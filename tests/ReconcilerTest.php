@@ -20,14 +20,19 @@ function paymos_m2_reconciler(array $opts = array())
     $gateway = isset($opts['gateway']) ? $opts['gateway'] : new FakeOrderGateway();
     $snapshots = isset($opts['snapshots']) ? $opts['snapshots'] : new InMemorySnapshotRepository(array(paymos_m2_snapshot()));
     $invoiceJson = isset($opts['invoice']) ? $opts['invoice'] : array();
+    $settings = isset($opts['settings'])
+        ? $opts['settings']
+        : paymos_m2_settings(array('payment/paymos/paid_order_status' => 'processing'));
 
     return new Reconciler(
         Config::fromArray(paymos_m2_generated_config()),
         $snapshots,
-        new OrderMapper($gateway, paymos_m2_settings(array('payment/paymos/paid_order_status' => 'processing'))),
-        static function () use ($invoiceJson) {
-            return paymos_m2_reverse_client($invoiceJson);
-        }
+        new OrderMapper($gateway, $settings),
+        isset($opts['clientFactory'])
+            ? $opts['clientFactory']
+            : static function () use ($invoiceJson) {
+                return paymos_m2_reverse_client($invoiceJson);
+            }
     );
 }
 
@@ -93,4 +98,59 @@ function test_magento_reconciler_recovers_review_after_amount_correction()
     assertSameValue(1, $reconciler->run(), 'Correction is picked up by reconciliation.');
     assertSameValue(0, $reconciler->run(), 'Completed payment is no longer processed.');
     assertSameValue(1, count($gateway->opsOfType('invoice')), 'Exactly one native payment.');
+}
+
+function test_magento_reconciler_blocks_cross_environment_rows_per_store()
+{
+    // 1. Sandbox snapshot on Store 7 configured as live -> blocked before API lookup, never invoiced.
+    $gatewayLive = new FakeOrderGateway();
+    $gatewayLive->setStoreId(7);
+    $snapshotsLive = new InMemorySnapshotRepository(array(paymos_m2_snapshot()));
+    $apiCalled = false;
+    $reconcilerLive = paymos_m2_reconciler(array(
+        'gateway' => $gatewayLive,
+        'snapshots' => $snapshotsLive,
+        'settings' => paymos_m2_settings(array(
+            'payment/paymos/mode' => 'sandbox',
+            'payment/paymos/mode|7' => 'live',
+            'payment/paymos/paid_order_status' => 'processing',
+        )),
+        'clientFactory' => static function () use (&$apiCalled) {
+            $apiCalled = true;
+            return paymos_m2_reverse_client();
+        },
+    ));
+
+    assertSameValue(0, $reconcilerLive->run(), 'Reconciler must apply 0 sandbox rows on a live store.');
+    assertFalseValue($apiCalled, 'Reconciler must skip cross-env rows before API calls.');
+    assertSameValue(0, count($gatewayLive->opsOfType('invoice')), 'Sandbox row on a live store must never be invoiced.');
+    assertSameValue('awaiting_payment', $snapshotsLive->findByOrderId(42)['status'], 'Skipped sandbox snapshot must stay non-paid.');
+    assertSameValue('warning', $gatewayLive->logs[0]['level'], 'Reconciler mismatch must log at warning level.');
+    assertSameValue('environment_mismatch', $gatewayLive->logs[0]['context']['reason'], 'Log context must report environment_mismatch.');
+
+    // 2. Live snapshot on Store 8 temporarily switched to sandbox -> blocked, never invoiced.
+    $gatewaySbx = new FakeOrderGateway();
+    $gatewaySbx->setStoreId(8);
+    $snapshotsSbx = new InMemorySnapshotRepository(array(paymos_m2_snapshot(array(
+        'paymos_invoice_id' => 'inv_live_8',
+        'environment' => 'live',
+        'project_id' => 'prj_live',
+    ))));
+    $reconcilerSbx = paymos_m2_reconciler(array(
+        'gateway' => $gatewaySbx,
+        'snapshots' => $snapshotsSbx,
+        'settings' => paymos_m2_settings(array(
+            'payment/paymos/mode' => 'live',
+            'payment/paymos/mode|8' => 'sandbox',
+            'payment/paymos/paid_order_status' => 'processing',
+        )),
+        'clientFactory' => static function () {
+            throw new RuntimeException('Live row must be skipped while store 8 is in sandbox.');
+        },
+    ));
+
+    assertSameValue(0, $reconcilerSbx->run(), 'Reconciler must apply 0 live rows on a sandbox store.');
+    assertSameValue(0, count($gatewaySbx->opsOfType('invoice')), 'Live row on a sandbox store must never auto-invoice.');
+    assertSameValue('awaiting_payment', $snapshotsSbx->findByOrderId(42)['status'], 'Live snapshot stays open.');
+    assertSameValue('environment_mismatch', $gatewaySbx->logs[0]['context']['reason'], 'Live-in-sandbox reconcile must log environment_mismatch.');
 }

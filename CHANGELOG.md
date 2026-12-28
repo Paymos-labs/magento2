@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.19] - 2026-12-28
+
+- security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages
+- chore: bundle Paymos PHP SDK v1.14.1
+
 ## [1.12.18] - 2026-12-27
 
 - chore: bundle Paymos PHP SDK v1.14.0

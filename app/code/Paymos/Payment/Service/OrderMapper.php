@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Paymos\Payment\Service;
 
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\WebhookEvent;
 
@@ -47,6 +48,27 @@ class OrderMapper
         return $this->gateway;
     }
 
+    public function activeMode(int $storeId): string
+    {
+        return $this->settings->mode($storeId);
+    }
+
+    public function noteEnvironmentMismatch(int $orderId, string $invoiceId, string $attemptEnvironment, string $activeEnvironment): void
+    {
+        $note = EnvironmentGuard::mismatchNote($invoiceId, $attemptEnvironment, $activeEnvironment);
+        $this->noteReview($orderId, $invoiceId, $note);
+        $this->gateway->logFailure(
+            'Paymos blocked settlement due to environment mismatch.',
+            [
+                'reason' => 'environment_mismatch',
+                'order_id' => $orderId,
+                'paymos_invoice_id' => $invoiceId,
+                'attempt_environment' => EnvironmentGuard::normalize($attemptEnvironment),
+                'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+            ]
+        );
+    }
+
     /** Load the native order and bind the snapshot to its exact increment id. */
     public function loadSnapshotOrder(array $row): array
     {
@@ -82,6 +104,36 @@ class OrderMapper
 
         $orderId = (int) $row['order_id'];
         $order = $this->loadSnapshotOrder($row);
+
+        $attemptEnvironment = isset($row['environment']) && is_scalar($row['environment'])
+            ? (string) $row['environment']
+            : '';
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : [];
+        $isTest = array_key_exists('is_test', $data) ? $data['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $attemptEnvironment)) {
+            throw new \UnexpectedValueException('Paymos event is_test does not match snapshot environment.');
+        }
+
+        $activeEnvironment = $this->activeMode((int) $order['store_id']);
+        if (!EnvironmentGuard::isSettlementAllowed($attemptEnvironment, $activeEnvironment)) {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $this->noteEnvironmentMismatch($orderId, $event->invoiceId(), $attemptEnvironment, $activeEnvironment);
+            } else {
+                $this->gateway->log(
+                    'Paymos ignored event due to environment mismatch.',
+                    [
+                        'reason' => 'environment_mismatch',
+                        'order_id' => $orderId,
+                        'paymos_invoice_id' => $event->invoiceId(),
+                        'attempt_environment' => EnvironmentGuard::normalize($attemptEnvironment),
+                        'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+                        'action' => $action,
+                    ]
+                );
+            }
+            return false;
+        }
 
         // Roll-back guard: out-of-order delivery (a stale confirming, a late
         // cancelled/expired/underpaid after paid) must never downgrade a paid
@@ -138,6 +190,15 @@ class OrderMapper
      */
     private function complete(WebhookEvent $event, array $row, array $order, bool $notifyCustomer): bool
     {
+        $attemptEnvironment = isset($row['environment']) && is_scalar($row['environment'])
+            ? (string) $row['environment']
+            : '';
+        $activeEnvironment = $this->activeMode((int) $order['store_id']);
+        if (!EnvironmentGuard::isSettlementAllowed($attemptEnvironment, $activeEnvironment)) {
+            $this->noteEnvironmentMismatch((int) $order['order_id'], $event->invoiceId(), $attemptEnvironment, $activeEnvironment);
+            return false;
+        }
+
         $this->gateway->setPaymentFlag((int) $order['order_id'], 'paymos_observed_status:' . $event->invoiceId(), $event->status());
         if (!empty($order['is_paid'])) { return true; }
         if ((string) $order['state'] === 'canceled') {

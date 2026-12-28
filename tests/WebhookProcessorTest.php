@@ -22,15 +22,20 @@ function paymos_m2_processor(array $opts = array())
     });
     $gateway = isset($opts['gateway']) ? $opts['gateway'] : new FakeOrderGateway();
     $invoiceJson = isset($opts['invoice']) ? $opts['invoice'] : array();
+    $settings = isset($opts['settings'])
+        ? $opts['settings']
+        : paymos_m2_settings(array('payment/paymos/paid_order_status' => 'processing'));
 
     $processor = new WebhookProcessor(
         $config,
         $snapshots,
         $eventStore,
-        new OrderMapper($gateway, paymos_m2_settings(array('payment/paymos/paid_order_status' => 'processing'))),
-        static function () use ($invoiceJson) {
-            return paymos_m2_reverse_client($invoiceJson);
-        }
+        new OrderMapper($gateway, $settings),
+        isset($opts['clientFactory'])
+            ? $opts['clientFactory']
+            : static function () use ($invoiceJson) {
+                return paymos_m2_reverse_client($invoiceJson);
+            }
     );
 
     return array('processor' => $processor, 'gateway' => $gateway, 'eventStore' => $eventStore, 'snapshots' => $snapshots);
@@ -253,4 +258,112 @@ function test_magento_webhook_answers_409_while_the_event_is_still_being_process
     assertSameValue(409, $result->httpCode(), 'an event still in flight must be answered non-2xx so the server retries.');
     assertTrueValue(isset($connection->rows['evt_inflight']), 'the retry must not release the lock the first delivery still holds.');
     assertSameValue(0, count($gateway->opsOfType('invoice')), 'nothing may be applied while the event is in flight.');
+}
+
+function test_magento_webhook_blocks_sandbox_in_live_per_store_without_retry_storm()
+{
+    $gateway = new FakeOrderGateway();
+    $gateway->setStoreId(7);
+    $eventStore = new RecordingEventStore();
+    $snapshots = new InMemorySnapshotRepository(array(paymos_m2_snapshot()));
+    // Default scope is sandbox, but Store 7 (owner of order #42) is live.
+    $settings = paymos_m2_settings(array(
+        'payment/paymos/mode' => 'sandbox',
+        'payment/paymos/mode|7' => 'live',
+        'payment/paymos/paid_order_status' => 'processing',
+    ));
+    $ctx = paymos_m2_processor(array(
+        'gateway' => $gateway,
+        'eventStore' => $eventStore,
+        'snapshots' => $snapshots,
+        'settings' => $settings,
+        'clientFactory' => static function () {
+            throw new RuntimeException('Cross-env mismatch must block before reverse verification.');
+        },
+    ));
+
+    $body = json_encode(paymos_m2_invoice_event('evt_sbx_in_live_store7', 'invoice.paid', 'paid'));
+    $sig = paymos_m2_signed_header('whsec_test_secret', $body, 1709000000);
+    $result = $ctx['processor']->handle($body, $sig, true, 1709000000);
+
+    assertSameValue(200, $result->httpCode(), 'Sandbox paid on a live store must return non-5xx 200 (never 500 retry storm).');
+    assertContainsValue('environment_mismatch', $result->message(), 'Response must report environment_mismatch.');
+    assertTrueValue($eventStore->committed, 'Mismatch event must commit dedup.');
+    assertFalseValue($eventStore->released, 'Mismatch event must not release for infinite retry.');
+    assertSameValue(0, count($gateway->opsOfType('invoice')), 'Sandbox paid on a live store must NEVER call invoiceOrder.');
+    assertSameValue('payment_review', $snapshots->findByOrderId(42)['status'], 'Snapshot must move to payment_review, never paid.');
+    $comments = $gateway->opsOfType('comment');
+    assertSameValue(1, count($comments), 'Mismatch must leave one manual-review comment.');
+    assertContainsValue('sandbox', $comments[0]['comment'], 'Review comment must name attempt environment.');
+    assertContainsValue('live', $comments[0]['comment'], 'Review comment must name active environment.');
+
+    // A second distinct settlement event must not duplicate the review comment or invoice the order.
+    $bodyOver = json_encode(paymos_m2_invoice_event('evt_sbx_over_store7', 'invoice.paid_over', 'paid_over'));
+    $resOver = $ctx['processor']->handle($bodyOver, paymos_m2_signed_header('whsec_test_secret', $bodyOver, 1709000000), true, 1709000000);
+    assertSameValue(200, $resOver->httpCode(), 'Second mismatch event must also return 200.');
+    assertSameValue(1, count($gateway->opsOfType('comment')), 'Review comment must remain idempotent.');
+    assertSameValue(0, count($gateway->opsOfType('invoice')), 'Order must remain uninvoiced.');
+
+    // Non-settlement sandbox event on a live store is ignored cleanly without calling setStatus or cancel.
+    $bodyConf = json_encode(paymos_m2_invoice_event('evt_sbx_conf_store7', 'invoice.confirming', 'confirming'));
+    $resConf = $ctx['processor']->handle($bodyConf, paymos_m2_signed_header('whsec_test_secret', $bodyConf, 1709000000), true, 1709000000);
+    assertSameValue(200, $resConf->httpCode(), 'Non-settlement mismatch must return 200.');
+    assertSameValue(0, count($gateway->opsOfType('status')), 'Non-settlement mismatch must not mutate order status.');
+}
+
+function test_magento_webhook_holds_live_in_sandbox_per_store()
+{
+    $gateway = new FakeOrderGateway();
+    $gateway->setStoreId(7);
+    $eventStore = new RecordingEventStore();
+    $snapshots = new InMemorySnapshotRepository(array(paymos_m2_snapshot(array(
+        'paymos_invoice_id' => 'inv_live_7',
+        'environment' => 'live',
+        'project_id' => 'prj_live',
+    ))));
+    // Default scope is live, but Store 7 was temporarily switched to sandbox.
+    $settings = paymos_m2_settings(array(
+        'payment/paymos/mode' => 'live',
+        'payment/paymos/mode|7' => 'sandbox',
+        'payment/paymos/paid_order_status' => 'processing',
+    ));
+    $ctx = paymos_m2_processor(array(
+        'gateway' => $gateway,
+        'eventStore' => $eventStore,
+        'snapshots' => $snapshots,
+        'settings' => $settings,
+    ));
+
+    $body = json_encode(paymos_m2_invoice_event('evt_live_in_sbx_store7', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_live_7',
+            'project_id' => 'prj_live',
+            'is_test' => false,
+        ),
+    )));
+    $result = $ctx['processor']->handle($body, paymos_m2_signed_header('whsec_live_secret', $body, 1709000000), true, 1709000000);
+
+    assertSameValue(200, $result->httpCode(), 'Live payment during sandbox mode must return non-5xx 200.');
+    assertContainsValue('environment_mismatch', $result->message(), 'Response must report environment_mismatch.');
+    assertTrueValue($eventStore->committed, 'Held event must commit dedup.');
+    assertSameValue(0, count($gateway->opsOfType('invoice')), 'Live payment during sandbox mode must not auto-invoice.');
+    assertSameValue(0, count($gateway->opsOfType('cancel')), 'Live payment during sandbox mode must not cancel order.');
+    $comments = $gateway->opsOfType('comment');
+    assertSameValue(1, count($comments), 'Live-in-sandbox must record a manual-review comment.');
+    assertContainsValue('inv_live_7', $comments[0]['comment'], 'Review comment must name live Paymos invoice.');
+}
+
+function test_magento_webhook_rejects_non_boolean_is_test_values()
+{
+    foreach (array('null' => null, 'string_true' => 'true', 'string_false' => 'false', 'int_one' => 1, 'int_zero' => 0) as $label => $badValue) {
+        $gateway = new FakeOrderGateway();
+        $ctx = paymos_m2_processor(array('gateway' => $gateway));
+        $event = paymos_m2_invoice_event('evt_bad_bool_' . $label, 'invoice.paid', 'paid');
+        $event['data']['is_test'] = $badValue;
+        $body = json_encode($event);
+
+        $res = $ctx['processor']->handle($body, paymos_m2_signed_header('whsec_test_secret', $body, 1709000000), true, 1709000000);
+        assertSameValue(400, $res->httpCode(), $label . ': non-boolean is_test must be rejected with 400.');
+        assertSameValue(0, count($gateway->opsOfType('invoice')), $label . ': non-boolean is_test must never invoice.');
+    }
 }

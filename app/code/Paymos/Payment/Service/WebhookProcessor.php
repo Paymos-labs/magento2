@@ -9,6 +9,7 @@ use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\EventStoreInterface;
@@ -86,8 +87,16 @@ class WebhookProcessor
             }
 
             $this->assertPayloadEnvironment($event, $environment);
-            $this->applyVerifiedEvent($event, $environment, $notifyCustomer);
+            $mismatchOutcome = null;
+            $this->applyVerifiedEvent($event, $environment, $notifyCustomer, $mismatchOutcome);
             $this->commitEvent();
+
+            if ($mismatchOutcome === 'manual_review') {
+                return new CallbackResult(200, 'Manual review: environment_mismatch');
+            }
+            if ($mismatchOutcome === 'ignored') {
+                return new CallbackResult(200, 'Ignored: environment_mismatch');
+            }
 
             return new CallbackResult(200, 'OK');
         } catch (DuplicateEventException $e) {
@@ -119,7 +128,7 @@ class WebhookProcessor
         }
     }
 
-    private function applyVerifiedEvent(WebhookEvent $event, string $environment, bool $notifyCustomer): void
+    private function applyVerifiedEvent(WebhookEvent $event, string $environment, bool $notifyCustomer, ?string &$mismatchOutcome = null): void
     {
         $externalOrderId = $event->externalOrderId();
         if ($externalOrderId === '') {
@@ -131,12 +140,12 @@ class WebhookProcessor
             throw new \UnexpectedValueException('Paymos Magento invoice snapshot was not found.');
         }
 
-        $this->snapshots->synchronized((int) $row['order_id'], function () use ($event, $environment, $notifyCustomer): void {
-            $this->applyOwnedEvent($event, $environment, $notifyCustomer);
+        $this->snapshots->synchronized((int) $row['order_id'], function () use ($event, $environment, $notifyCustomer, &$mismatchOutcome): void {
+            $this->applyOwnedEvent($event, $environment, $notifyCustomer, $mismatchOutcome);
         });
     }
 
-    private function applyOwnedEvent(WebhookEvent $event, string $environment, bool $notifyCustomer): void
+    private function applyOwnedEvent(WebhookEvent $event, string $environment, bool $notifyCustomer, ?string &$mismatchOutcome = null): void
     {
         $row = $this->snapshots->findByExternalOrderId($event->externalOrderId());
         if (!is_array($row)) {
@@ -144,7 +153,37 @@ class WebhookProcessor
         }
 
         $this->assertRowMatchesEvent($row, $event, $environment);
-        $this->orderMapper->loadSnapshotOrder($row);
+        $order = $this->orderMapper->loadSnapshotOrder($row);
+        $activeEnvironment = $this->orderMapper->activeMode((int) $order['store_id']);
+        $action = StatusMapper::invoiceAction($event->type(), $event->status());
+
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $activeEnvironment)) {
+            $this->snapshots->assertLocked((int) $row['order_id']);
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                $this->orderMapper->noteEnvironmentMismatch(
+                    (int) $order['order_id'],
+                    $event->invoiceId(),
+                    $environment,
+                    $activeEnvironment
+                );
+                $this->snapshots->updateStatus($event->invoiceId(), 'payment_review');
+                $mismatchOutcome = 'manual_review';
+            } else {
+                $this->orderMapper->gateway()->log(
+                    'Paymos ignored webhook due to environment mismatch.',
+                    [
+                        'reason' => 'environment_mismatch',
+                        'order_id' => (int) $order['order_id'],
+                        'paymos_invoice_id' => $event->invoiceId(),
+                        'attempt_environment' => EnvironmentGuard::normalize($environment),
+                        'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+                        'event_type' => $event->type(),
+                    ]
+                );
+                $mismatchOutcome = 'ignored';
+            }
+            return;
+        }
 
         if ($this->requiresReverseVerify($event)) {
             $result = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, [
@@ -243,16 +282,11 @@ class WebhookProcessor
 
     private function assertPayloadEnvironment(WebhookEvent $event, string $environment): void
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            throw new \UnexpectedValueException('Webhook payload is missing the environment flag.');
-        }
-
-        if ($environment === 'sandbox' && $isTest !== true) {
-            throw new \UnexpectedValueException('Sandbox webhook payload is not marked as test.');
-        }
-        if ($environment === 'live' && $isTest !== false) {
-            throw new \UnexpectedValueException('Live webhook payload is marked as test.');
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : [];
+        $isTest = array_key_exists('is_test', $data) ? $data['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $environment)) {
+            throw new \UnexpectedValueException('Webhook payload is_test does not match verified environment.');
         }
     }
 

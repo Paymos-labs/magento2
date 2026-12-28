@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Paymos\Payment\Service;
 
 use Paymos\Client;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\WebhookEvent;
 
@@ -72,9 +73,31 @@ class Reconciler
                     $applied += $this->snapshots->synchronized((int) $row['order_id'], function () use ($row, $now): int {
                         $row = $this->snapshots->findByExternalOrderId((string) $row['external_order_id']);
                         if (!is_array($row) || StatusMapper::isFinalStatus((string) $row['status'])) { return 0; }
-                        $invoice = $this->client((string) $row['environment'])->invoices()->get((string) $row['paymos_invoice_id']);
+                        $order = $this->orderMapper->loadSnapshotOrder($row);
+                        $rowEnvironment = isset($row['environment']) && is_scalar($row['environment']) ? (string) $row['environment'] : '';
+                        $activeEnvironment = $this->orderMapper->activeMode((int) $order['store_id']);
+                        if (!EnvironmentGuard::isSettlementAllowed($rowEnvironment, $activeEnvironment)) {
+                            $this->orderMapper->gateway()->logFailure(
+                                'Paymos reconcile skipped row due to environment mismatch.',
+                                [
+                                    'reason' => 'environment_mismatch',
+                                    'order_id' => (int) $order['order_id'],
+                                    'store_id' => (int) $order['store_id'],
+                                    'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
+                                    'attempt_environment' => EnvironmentGuard::normalize($rowEnvironment),
+                                    'active_environment' => EnvironmentGuard::normalize($activeEnvironment),
+                                    'note' => EnvironmentGuard::mismatchNote(
+                                        (string) $row['paymos_invoice_id'],
+                                        $rowEnvironment,
+                                        $activeEnvironment
+                                    ),
+                                ]
+                            );
+                            return 0;
+                        }
+                        $invoice = $this->client($rowEnvironment)->invoices()->get((string) $row['paymos_invoice_id']);
                         $this->snapshots->assertLocked((int) $row['order_id']);
-                        if (!$this->snapshotMatches($row, $invoice)) {
+                        if (!$this->snapshotMatches($row, $invoice, $activeEnvironment)) {
                             $this->orderMapper->gateway()->log('Paymos reconcile skipped a snapshot mismatch.', [
                                 'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
                             ]);
@@ -123,10 +146,14 @@ class Reconciler
      * @param array<string, mixed> $row
      * @param array<string, mixed> $invoice
      */
-    private function snapshotMatches(array $row, array $invoice): bool
+    private function snapshotMatches(array $row, array $invoice, ?string $activeEnvironment = null): bool
     {
-        $expectedTest = ((string) ($row['environment'] ?? '')) === 'sandbox';
-        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test']) || $invoice['is_test'] !== $expectedTest) {
+        $rowEnvironment = isset($row['environment']) && is_scalar($row['environment']) ? (string) $row['environment'] : '';
+        $isTest = array_key_exists('is_test', $invoice) ? $invoice['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $rowEnvironment)) {
+            return false;
+        }
+        if ($activeEnvironment !== null && !EnvironmentGuard::isSettlementAllowed($rowEnvironment, $activeEnvironment)) {
             return false;
         }
 
