@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.21] - 2026-12-30
+
+- fix(cms-plugins): align php-sdk floor to ^1.14.2 and add standalone CI to all 11 Tier-1 CMS repos
+- chore: rebuild canonical CMS package
+
 ## [1.12.20] - 2026-12-30
 
 - fix(plugins,release): unblock WISECP autorelease, restore php-sdk PHP 7.4 compat, and fix MCP/Rust/PrestaShop/Magento2 CI
