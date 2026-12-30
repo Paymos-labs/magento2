@@ -932,3 +932,65 @@ function test_magento_refund_fallback_without_refund_summary_suppresses_complete
         assertSameValue($postsBefore, $postsAfter, 'Suppressed repeat overpayment never POSTs to server');
     }
 }
+
+/**
+ * R5-A7-08: A signed withdrawal.* webhook whose invoice_id does not belong to any local
+ * Magento order (e.g. another store sharing the Paymos project/webhook) MUST be committed
+ * and ignored with HTTP 200 rather than throwing RuntimeException -> HTTP 500 retry storm.
+ */
+function test_magento_refund_unknown_foreign_invoice_webhook_is_ignored_with_200()
+{
+    list($db, $store, $http, $unused, $credentials) = magento_refund_fixture();
+    magento_refund_native_rows($db);
+    $gateway = magento_refund_inject(RefundNativeGateway::class, [
+        'resource' => new RefundResource($db),
+        'store' => $store,
+    ]);
+    assertSameValue(42, $gateway->findOrderForProviderInvoice('inv_123'), 'Known invoice resolves local order_id');
+    assertSameValue(null, $gateway->findOrderForProviderInvoice('inv_foreign_other_store'), 'Unknown invoice returns null');
+
+    $client = new \Paymos\Client(new \Paymos\ClientConfig('pk_test_key', 'sk_test_key'), $http);
+    $adapter = new RefundAdapter($store, $gateway, $credentials, new RefundClients($client));
+
+    $config = \Paymos\Payment\Service\Config::fromArray(paymos_m2_generated_config());
+    $events = new \Paymos\Webhook\InMemoryEventStore();
+    $mapper = new \Paymos\Payment\Service\OrderMapper(new \Paymos\Payment\Tests\FakeOrderGateway(), paymos_m2_settings());
+    $processor = new \Paymos\Payment\Service\WebhookProcessor(
+        $config,
+        new \Paymos\Payment\Tests\InMemorySnapshotRepository(),
+        $events,
+        $mapper,
+        null,
+        $adapter
+    );
+
+    $now = time();
+    $foreignEvent = [
+        'event_id' => 'evt_foreign_wdr_001',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'withdrawal_id' => 'wdr_foreign_999',
+            'external_order_id' => 'other-store-refund-999',
+            'invoice_id' => 'inv_foreign_other_store',
+            'project_id' => 'prj_123',
+            'is_test' => true,
+            'refund_mode' => 'full',
+            'amount' => '25.00',
+        ],
+    ];
+    $body = json_encode($foreignEvent);
+    $sig = paymos_m2_signed_header('whsec_test_secret', $body, $now);
+
+    $res = $processor->handle($body, $sig, false, $now);
+    assertSameValue(200, $res->httpCode(), 'R5-A7-08: foreign invoice withdrawal webhook must return 200 (not 500)');
+    assertSameValue('Ignored', $res->message(), 'R5-A7-08: foreign invoice withdrawal webhook reports Ignored');
+    assertSameValue([], $http->requests, 'R5-A7-08: foreign invoice withdrawal webhook must perform 0 outbound API calls');
+    assertSameValue(null, $store->unbound('wdr_foreign_999'), 'R5-A7-08: foreign invoice must not create unbound observation');
+
+    // Duplicate delivery is deduplicated cleanly with 200
+    $dup = $processor->handle($body, $sig, false, $now);
+    assertSameValue(200, $dup->httpCode(), 'R5-A7-08: committed foreign event deduplicates with 200');
+    assertTrueValue($dup->isDuplicate(), 'R5-A7-08: repeat delivery is recognized as duplicate');
+}

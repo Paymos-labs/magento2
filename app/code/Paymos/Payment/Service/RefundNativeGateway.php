@@ -126,16 +126,25 @@ class RefundNativeGateway
         return $invoice === null ? 0 : (int) $invoice['order_id'];
     }
 
-    public function orderForProviderInvoice(string $invoiceId): int
+    public function findOrderForProviderInvoice(string $invoiceId): ?int
     {
         $row = $this->defaultDb()->fetchRow(
             'SELECT * FROM ' . $this->defaultTable('paymos_payment_invoice') . ' WHERE paymos_invoice_id = ?',
             [$invoiceId]
         );
-        if (!is_array($row)) {
-            throw new \RuntimeException('refund_unbound_mapping_missing');
+        if (!is_array($row) || !isset($row['order_id'])) {
+            return null;
         }
         return (int) $row['order_id'];
+    }
+
+    public function orderForProviderInvoice(string $invoiceId): int
+    {
+        $orderId = $this->findOrderForProviderInvoice($invoiceId);
+        if ($orderId === null) {
+            throw new \RuntimeException('refund_unbound_mapping_missing');
+        }
+        return $orderId;
     }
 
     public function identity(int $orderId): array

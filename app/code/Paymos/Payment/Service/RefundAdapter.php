@@ -187,12 +187,12 @@ class RefundAdapter implements NativeRefundProjectorInterface
         });
     }
 
-    public function handleEvent(WebhookEvent $event, string $environment): void
+    public function handleEvent(WebhookEvent $event, string $environment): bool
     {
         $payload = $event->toArray();
         $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : [];
         if (strpos($event->type(), 'withdrawal.') !== 0 || empty($data['invoice_id'])) {
-            return;
+            return false;
         }
         if (($data['is_test'] ?? null) !== ($environment === 'sandbox')) {
             throw new \UnexpectedValueException('refund_callback_scope_conflict');
@@ -203,9 +203,14 @@ class RefundAdapter implements NativeRefundProjectorInterface
             $intent = $this->store->findByWithdrawalId($data['withdrawal_id']);
         }
         if ($intent === null) {
-            $this->readUnbound((string) ($data['withdrawal_id'] ?? ''), (string) $data['invoice_id'],
-                $environment, (string) ($data['project_id'] ?? ''), (string) ($data['refund_mode'] ?? $data['mode'] ?? ''));
-            return;
+            return $this->readUnbound(
+                (string) ($data['withdrawal_id'] ?? ''),
+                (string) $data['invoice_id'],
+                $environment,
+                (string) ($data['project_id'] ?? ''),
+                (string) ($data['refund_mode'] ?? $data['mode'] ?? ''),
+                true
+            );
         }
         if ($environment !== $intent->environment() || ($data['is_test'] ?? null) !== ($environment === 'sandbox')
             || ($data['invoice_id'] ?? null) !== $intent->invoiceId() || ($data['project_id'] ?? null) !== $intent->projectId()
@@ -214,6 +219,7 @@ class RefundAdapter implements NativeRefundProjectorInterface
             throw new \UnexpectedValueException('refund_callback_scope_conflict');
         }
         $this->reconcile($intent->operationId());
+        return true;
     }
 
     public function run(int $budget = 500): int
@@ -267,12 +273,22 @@ class RefundAdapter implements NativeRefundProjectorInterface
         return $count;
     }
 
-    private function readUnbound(string $id, string $invoiceId, string $environment, string $projectId, string $mode): void
+    private function readUnbound(string $id, string $invoiceId, string $environment, string $projectId, string $mode, bool $ignoreMissingOrder = false): bool
     {
-        if ($id === '' || $invoiceId === '' || $projectId === '' || !in_array($mode, ['full', 'overpayment'], true)) {
+        if ($id === '' || $invoiceId === '') {
             throw new \UnexpectedValueException('refund_unbound_scope_invalid');
         }
-        $orderId = $this->native->orderForProviderInvoice($invoiceId);
+        try {
+            $orderId = $this->native->orderForProviderInvoice($invoiceId);
+        } catch (\RuntimeException $error) {
+            if ($ignoreMissingOrder && $error->getMessage() === 'refund_unbound_mapping_missing') {
+                return false;
+            }
+            throw $error;
+        }
+        if ($projectId === '' || !in_array($mode, ['full', 'overpayment'], true)) {
+            throw new \UnexpectedValueException('refund_unbound_scope_invalid');
+        }
         $key = $this->native->paymentKey($orderId);
         $this->store->withPaymentLock($key, function () use ($id, $invoiceId, $environment, $projectId, $mode, $orderId) {
             $mapping = $this->native->identity($orderId);
@@ -300,6 +316,7 @@ class RefundAdapter implements NativeRefundProjectorInterface
             }
             $this->native->observeUnbound($orderId, $refund);
         });
+        return true;
     }
 
     private function notify(RefundIntent $intent): void

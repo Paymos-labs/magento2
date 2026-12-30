@@ -144,6 +144,9 @@ jobs:
           }
           config = data.setdefault("config", {})
           config["allow-plugins"] = True
+          # Magento 2.4.9's own transitive predis/predis triggers Composer 2.9+ audit.block-insecure
+          # in this disposable upstream-platform DI-compile harness.
+          config["audit"] = {"block-insecure": False}
           manifest.write_text(json.dumps(data, indent=4) + "\n")
           EOF
           composer require --no-interaction \

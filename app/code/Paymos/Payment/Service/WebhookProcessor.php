@@ -76,9 +76,9 @@ class WebhookProcessor
             $event = $verified->event();
 
             if (strpos($event->type(), 'withdrawal.') === 0 && $this->refunds !== null) {
-                $this->refunds->handleEvent($event, $environment);
+                $handled = $this->refunds->handleEvent($event, $environment);
                 $this->commitEvent();
-                return new CallbackResult(200, 'OK');
+                return new CallbackResult(200, $handled ? 'OK' : 'Ignored');
             }
 
             if (!$event->isInvoiceEvent()) {
